@@ -112,10 +112,28 @@ export function inspectAuthPage(credentials = null, act = false, targetSite = nu
   }
   const nodes = selector => documents.flatMap(doc => [...doc.querySelectorAll(selector)])
   const inputs = nodes('input').filter(visible)
+  const password = inputs.find(node => node.type === 'password')
+  const otpInput = inputs.some(node => /otc|otp|one-time-code|ProofConfirmation/i.test(`${node.name} ${node.id} ${node.autocomplete}`))
+  const guest = host === 'moodle.hku.hk' && documents.some(doc => doc.body?.classList.contains('notloggedin'))
+  // Fast-path connected Moodle and SIS timetable views without scanning every
+  // anchor/button computed style or forcing a full-document innerText layout.
+  if (service && !password && !guest && !otpInput) {
+    if (host === 'moodle.hku.hk' && nodes('.usermenu .userbutton,[data-region="myoverview"]').some(visible)) {
+      return { state: 'authenticated' }
+    }
+    if (host === 'sweb.hku.hk') {
+      const hasWeeklyGrid = nodes('[name="DERIVED_CLASS_S_SSR_NEXT_WEEK"],[name="DERIVED_CLASS_S_SSR_PREV_WEEK"],#WEEKLY_SCHED_HTMLAREA,table[summary*="Weekly Schedule"],.bkgCalViewWDHeader,.bkgCalViewwdheader').some(visible)
+      const rawText = !hasWeeklyGrid && /\/MyWeekly\/showTimetable/.test(location.pathname)
+        ? documents.map(doc => doc.body?.textContent || '').join(' ').slice(0, 30_000)
+        : ''
+      if (hasWeeklyGrid || (rawText && /Week\s+of\s+\d{1,2}\/\d{1,2}\/\d{4}/i.test(rawText))) {
+        return { state: 'authenticated' }
+      }
+    }
+  }
   const controls = nodes('a,button,input[type=submit],input[type=button]').filter(visible)
   const label = node => `${node.innerText || node.textContent || ''} ${node.value || ''} ${node.getAttribute('aria-label') || ''}`.trim()
   const text = documents.map(doc => doc.body?.innerText || '').join(' ').slice(0, 30_000)
-  const password = inputs.find(node => node.type === 'password')
   const email = inputs.find(node => /^(email|text)$/.test(node.type) && /email|user|login|account|loginfmt/i.test(`${node.name} ${node.id} ${node.autocomplete} ${node.placeholder}`))
   const once = (key, action) => {
     const done = window.__myhkuAuthActions ||= new Set()
@@ -136,7 +154,6 @@ export function inspectAuthPage(credentials = null, act = false, targetSite = nu
           url.searchParams.get('cmd')?.toLowerCase() === 'logout'
       } catch { return false }
     })
-  const guest = host === 'moodle.hku.hk' && documents.some(doc => doc.body?.classList.contains('notloggedin'))
   const moodle = host === 'moodle.hku.hk' && nodes('.usermenu .userbutton,[data-region="myoverview"]').some(visible)
   const sis = /^(?:sis-main|sweb|intraweb)\.hku\.hk$/.test(host) && (nodes('[name="DERIVED_CLASS_S_SSR_NEXT_WEEK"],[name="DERIVED_CLASS_S_SSR_PREV_WEEK"],#WEEKLY_SCHED_HTMLAREA,table[summary*="Weekly Schedule"],.bkgCalViewWDHeader,.bkgCalViewwdheader').some(visible) || (host === 'sweb.hku.hk' && /\/MyWeekly\/showTimetable/.test(location.pathname) && /Week\s+of\s+\d{1,2}\/\d{1,2}\/\d{4}/i.test(text)))
   const sisShell = host === 'sis-main.hku.hk' && nodes('#pthdr2signout').some(node => /^(?:Sign Out|退出|登出|注销)$/i.test(node.textContent.trim()))

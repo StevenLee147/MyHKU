@@ -367,7 +367,29 @@ test('regression: compressed Content-Length drift, legacy signatures, cross-cour
       async () => [],
     )
     assert.deepEqual(resolvedPopup, [directPdf], 'Popup workaround page automatically resolves via redirect=1')
-    void fileLinksFromHtml
+
+    // 7. Pure-Node fileLinksFromHtml extracts region-main links, decodes &amp; entities, and rejects password forms without BrowserWindow
+    const nodeParsedLinks = fileLinksFromHtml(
+      '<nav><a href="https://moodle.hku.hk/pluginfile.php/1/nav.pdf">Nav</a></nav>' +
+      '<div id="region-main"><a href="https://moodle.hku.hk/pluginfile.php/88/mod_resource/content/2/Week-12.pdf?forcedownload=1&amp;rev=2">Lecture</a></div>',
+      'https://moodle.hku.hk/mod/resource/view.php?id=99',
+    )
+    assert.deepEqual(nodeParsedLinks, ['https://moodle.hku.hk/pluginfile.php/88/mod_resource/content/2/Week-12.pdf?forcedownload=1&rev=2'])
+    assert.deepEqual(
+      fileLinksFromHtml('<form><input type="password" name="pwd"><a href="https://moodle.hku.hk/pluginfile.php/1/a.pdf">x</a></form>', 'https://moodle.hku.hk/login/index.php'),
+      [],
+    )
+
+    // 8. scanStorageDirectory skips deep project subtrees (depth > 2) and build/venv directories in large coursework monorepos
+    fs.mkdirSync(path.join(tmpRoot, 'GLIS1901', 'Final Project', 'dataset', 'images'), { recursive: true })
+    fs.writeFileSync(path.join(tmpRoot, 'GLIS1901', 'Final Project', 'dataset', 'images', 'sample001.png'), 'img')
+    fs.mkdirSync(path.join(tmpRoot, 'GLIS1901', 'node_modules', 'pkg'), { recursive: true })
+    fs.writeFileSync(path.join(tmpRoot, 'GLIS1901', 'node_modules', 'pkg', 'index.js'), 'mod')
+    fs.writeFileSync(path.join(tmpRoot, 'GLIS1901', 'Final Project', 'Project_Spec.pdf'), 'spec')
+    const boundedScan = await scanStorageDirectory(tmpRoot)
+    assert.equal(boundedScan.files.some(f => f.filename === 'Project_Spec.pdf'), true, 'indexes valid course category file at depth 2')
+    assert.equal(boundedScan.files.some(f => f.filename === 'sample001.png'), false, 'skips deep nested dataset files beyond category depth')
+    assert.equal(boundedScan.files.some(f => f.filename === 'index.js'), false, 'skips ignored build/dependency directories')
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }

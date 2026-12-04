@@ -449,6 +449,16 @@
   background: var(--bg-surface);
 }
 
+.dl-queue-list > .dl-queue-item:nth-child(n + 9) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 76px;
+}
+
+.resource-columns > .resource-course:nth-child(n + 5) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 280px;
+}
+
 .dl-queue-item.status-downloading {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent-soft) 35%, var(--bg-surface));

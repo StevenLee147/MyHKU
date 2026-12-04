@@ -104,7 +104,20 @@ app.whenReady().then(async () => {
     if (url.hostname === 'sweb.hku.hk') return html('<div class="bkgCalViewWDHeader">Monday</div>')
     if (url.hostname === 'intraweb.hku.hk') return html('<p>Loading…</p>')
     if (url.hostname === 'moodle.hku.hk') {
-      if (url.pathname === '/mod/resource/view.php') return html('<object data="https://moodle.hku.hk/pluginfile.php/123/mod_resource/content/1/fixture.txt"></object>')
+      if (url.pathname === '/mod/resource/view.php') {
+        if (url.searchParams.get('id') === '303') {
+          return new Response('', {
+            status: 303,
+            headers: { Location: 'https://moodle.hku.hk/pluginfile.php/123/mod_resource/content/2/redirected-lecture.pdf' },
+          })
+        }
+        return html('<object data="https://moodle.hku.hk/pluginfile.php/123/mod_resource/content/1/fixture.txt"></object>')
+      }
+      if (url.pathname.endsWith('/redirected-lecture.pdf')) {
+        return new Response('Redirected PDF fixture bytes', {
+          headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="redirected-lecture.pdf"' },
+        })
+      }
       if (url.pathname.startsWith('/pluginfile.php/')) return new Response('Fixture document bytes', { headers: { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="fixture.txt"' } })
       if (url.pathname === '/lib/ajax/service.php' && url.searchParams.get('sesskey') === 'largeFixtureSess') {
         const enrolled = Array.from({ length: 20 }, (_, i) => ({
@@ -201,7 +214,10 @@ app.whenReady().then(async () => {
   assert.equal(readFileSync(downloadPath, 'utf8'), 'Fixture document bytes')
   await invoke('window.myhkuDesktop.downloadResource("https://moodle.hku.hk/mod/resource/view.php?id=13")')
   assert.equal(readFileSync(join(app.getPath('userData'), 'fixture (1).txt'), 'utf8'), 'Fixture document bytes', 'repeated downloads never overwrite existing files')
-  assert.equal(BrowserWindow.getAllWindows().length, 4, 'download parser is disposed and no original page window opens')
+  const redirectDetailed = await invoke('window.myhkuDesktop.downloadResourceDetailed({ taskId: "dl-redir-303", url: "https://moodle.hku.hk/mod/resource/view.php?id=303", course: "GLIS1901 Foundations", title: "Redirected Lecture", organizeMode: "bglis" })')
+  assert.equal(redirectDetailed.count, 1, 'HTTP 303 Moodle redirect downloads cleanly without Redirect was cancelled error')
+  assert.equal(readFileSync(redirectDetailed.paths[0], 'utf8'), 'Redirected PDF fixture bytes')
+  assert.equal(BrowserWindow.getAllWindows().length, 4, 'download parser creates zero extra BrowserWindows and no original page window opens')
   assert.equal(shows, dashboardShows, 'resource download never reveals a window')
   console.log('PASS native resource IPC downloads file bytes without opening the Moodle page')
   const bridgeUrl = `http://127.0.0.1:${process.env.MYHKU_BRIDGE_PORT}`

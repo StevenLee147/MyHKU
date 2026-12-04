@@ -47,6 +47,12 @@ export type DownloadQueueSnapshot = {
   totalCompletedBytes: number
 }
 
+export type DownloadQueueBadgeSnapshot = {
+  activeCount: number
+  queuedCount: number
+  failedCount: number
+}
+
 export type EnqueueDownloadInput = {
   resource: LiveResource
   url: string
@@ -70,9 +76,28 @@ let queueItems: DownloadQueueItem[] = loadPersistedQueue()
 let queuePaused = false
 let runningWorkers = 0
 let progressListenerBound = false
+let unloadPersistBound = false
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let progressFlushTimer: ReturnType<typeof setTimeout> | null = null
+const pendingProgressPayloads = new Map<string, {
+  taskId: string
+  phase?: DownloadQueueItem['phase']
+  fileIndex?: number
+  fileCount?: number
+  currentFilename?: string
+  transferredBytes?: number
+  totalBytes?: number
+  targetDir?: string
+}>()
 let cachedSnapshot: DownloadQueueSnapshot = computeSnapshot(queueItems, queuePaused)
+let cachedBadgeSnapshot: DownloadQueueBadgeSnapshot = {
+  activeCount: cachedSnapshot.activeCount,
+  queuedCount: cachedSnapshot.queuedCount,
+  failedCount: cachedSnapshot.failedCount,
+}
 
 const stateListeners = new Set<() => void>()
+const badgeListeners = new Set<() => void>()
 const completionListeners = new Set<(event: DownloadCompletionEvent) => void>()
 
 function loadPersistedQueue(): DownloadQueueItem[] {
@@ -99,13 +124,45 @@ function loadPersistedQueue(): DownloadQueueItem[] {
   }
 }
 
-function persistQueue(): void {
+function flushPersistedQueueNow(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
   if (typeof localStorage === 'undefined') return
   try {
     localStorage.setItem(DOWNLOAD_QUEUE_STORAGE_KEY, JSON.stringify(queueItems.slice(0, MAX_PERSISTED_ITEMS)))
   } catch {
     /* ignore quota errors */
   }
+}
+
+function persistQueue(): void {
+  if (typeof localStorage === 'undefined') return
+  if (typeof window === 'undefined') {
+    flushPersistedQueueNow()
+    return
+  }
+  if (!unloadPersistBound) {
+    unloadPersistBound = true
+    window.addEventListener('pagehide', flushPersistedQueueNow)
+    window.addEventListener('beforeunload', flushPersistedQueueNow)
+  }
+  if (persistTimer !== null) return
+  persistTimer = setTimeout(() => {
+    persistTimer = null
+    flushPersistedQueueNow()
+  }, 450)
+}
+
+function cleanDownloadErrorMessage(raw: string): string {
+  const stripped = String(raw || '')
+    .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+    .trim()
+  if (/Redirect was cancelled/i.test(stripped)) {
+    return 'Moodle 资源重定向中断，请点击重试下载'
+  }
+  return stripped || '下载失败，请重试'
 }
 
 function computeSnapshot(items: DownloadQueueItem[], paused: boolean): DownloadQueueSnapshot {
@@ -133,8 +190,31 @@ function computeSnapshot(items: DownloadQueueItem[], paused: boolean): DownloadQ
   }
 }
 
+function syncBadgeSnapshot(nextSnap: DownloadQueueSnapshot): void {
+  if (
+    cachedBadgeSnapshot.activeCount === nextSnap.activeCount &&
+    cachedBadgeSnapshot.queuedCount === nextSnap.queuedCount &&
+    cachedBadgeSnapshot.failedCount === nextSnap.failedCount
+  ) {
+    return
+  }
+  cachedBadgeSnapshot = {
+    activeCount: nextSnap.activeCount,
+    queuedCount: nextSnap.queuedCount,
+    failedCount: nextSnap.failedCount,
+  }
+  for (const listener of badgeListeners) {
+    try {
+      listener()
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
 function emitQueueChange(): void {
   cachedSnapshot = computeSnapshot(queueItems, queuePaused)
+  syncBadgeSnapshot(cachedSnapshot)
   persistQueue()
   for (const listener of stateListeners) {
     try {
@@ -145,19 +225,21 @@ function emitQueueChange(): void {
   }
 }
 
-function bindNativeProgressOnce(): void {
-  if (progressListenerBound || typeof window === 'undefined') return
-  if (!window.myhkuDesktop?.onDownloadProgress) return
-  progressListenerBound = true
-  window.myhkuDesktop.onDownloadProgress(payload => {
-    if (!payload?.taskId) return
-    const idx = queueItems.findIndex(item => item.taskId === payload.taskId)
-    if (idx < 0) return
-    const current = queueItems[idx]
-    if (current.status === 'completed' || current.status === 'cancelled') return
-    const next: DownloadQueueItem = {
+function flushPendingProgressUpdates(): void {
+  progressFlushTimer = null
+  if (pendingProgressPayloads.size === 0) return
+  const batch = new Map(pendingProgressPayloads)
+  pendingProgressPayloads.clear()
+  let changed = false
+  const nextItems = queueItems.map(current => {
+    const payload = batch.get(current.taskId)
+    if (!payload || current.status === 'completed' || current.status === 'cancelled' || current.status === 'failed') {
+      return current
+    }
+    changed = true
+    return {
       ...current,
-      phase: payload.phase,
+      phase: payload.phase ?? current.phase,
       ...(payload.fileIndex !== undefined ? { fileIndex: payload.fileIndex } : {}),
       ...(payload.fileCount !== undefined ? { fileCount: payload.fileCount } : {}),
       ...(payload.currentFilename ? { currentFilename: payload.currentFilename } : {}),
@@ -165,15 +247,28 @@ function bindNativeProgressOnce(): void {
       ...(typeof payload.totalBytes === 'number' && payload.totalBytes > 0 ? { totalBytes: payload.totalBytes } : {}),
       ...(payload.targetDir ? { savedDirectory: payload.targetDir } : {}),
     }
-    queueItems = [...queueItems.slice(0, idx), next, ...queueItems.slice(idx + 1)]
-    cachedSnapshot = computeSnapshot(queueItems, queuePaused)
-    for (const listener of stateListeners) {
-      try {
-        listener()
-      } catch {
-        /* ignore */
-      }
+  })
+  if (!changed) return
+  queueItems = nextItems
+  cachedSnapshot = computeSnapshot(queueItems, queuePaused)
+  for (const listener of stateListeners) {
+    try {
+      listener()
+    } catch {
+      /* ignore */
     }
+  }
+}
+
+function bindNativeProgressOnce(): void {
+  if (progressListenerBound || typeof window === 'undefined') return
+  if (!window.myhkuDesktop?.onDownloadProgress) return
+  progressListenerBound = true
+  window.myhkuDesktop.onDownloadProgress(payload => {
+    if (!payload?.taskId) return
+    pendingProgressPayloads.set(payload.taskId, payload)
+    if (progressFlushTimer !== null) return
+    progressFlushTimer = setTimeout(flushPendingProgressUpdates, 180)
   })
 }
 
@@ -352,9 +447,11 @@ async function executeTask(task: DownloadQueueItem): Promise<void> {
       }
     }
   } catch (error) {
+    pendingProgressPayloads.delete(task.taskId)
     const latest = queueItems.find(i => i.taskId === task.taskId)
     if (latest?.status === 'cancelled') return
-    const message = error instanceof Error ? error.message : '下载失败，请重试'
+    const rawMessage = error instanceof Error ? error.message : '下载失败，请重试'
+    const message = cleanDownloadErrorMessage(rawMessage)
     const isCancelled = /取消|abort/i.test(message)
     updateTask(task.taskId, prev => ({
       ...prev,
@@ -570,16 +667,33 @@ export function clearAllDownloadQueueState(): void {
   for (const id of activeIds) {
     void window.myhkuDesktop?.cancelDownload?.(id)
   }
+  pendingProgressPayloads.clear()
+  if (progressFlushTimer !== null) {
+    clearTimeout(progressFlushTimer)
+    progressFlushTimer = null
+  }
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
   queueItems = []
   queuePaused = false
   if (typeof localStorage !== 'undefined') {
     try { localStorage.removeItem(DOWNLOAD_QUEUE_STORAGE_KEY) } catch { /* ignore */ }
   }
-  emitQueueChange()
+  cachedSnapshot = computeSnapshot(queueItems, queuePaused)
+  syncBadgeSnapshot(cachedSnapshot)
+  for (const listener of stateListeners) {
+    try { listener() } catch { /* ignore */ }
+  }
 }
 
 export function getDownloadQueueSnapshot(): DownloadQueueSnapshot {
   return cachedSnapshot
+}
+
+export function getDownloadQueueBadgeSnapshot(): DownloadQueueBadgeSnapshot {
+  return cachedBadgeSnapshot
 }
 
 export function subscribeDownloadQueue(listener: () => void): () => void {
@@ -587,6 +701,14 @@ export function subscribeDownloadQueue(listener: () => void): () => void {
   stateListeners.add(listener)
   return () => {
     stateListeners.delete(listener)
+  }
+}
+
+export function subscribeDownloadQueueBadge(listener: () => void): () => void {
+  bindNativeProgressOnce()
+  badgeListeners.add(listener)
+  return () => {
+    badgeListeners.delete(listener)
   }
 }
 

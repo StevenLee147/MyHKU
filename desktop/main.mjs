@@ -1,8 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, safeStorage, session, shell, Tray, webFrameMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell, Tray, webFrameMain } from 'electron'
 import { computeFileSha1, evaluateRemoteResourceUpdate, fileLinksFromHtml, probeMoodleResource, resolveMoodleDownloads, saveMoodleDownload, scanStorageDirectory } from './downloads.mjs'
 import { AuthCoordinator, AUTH_TIMING, SERVICE_URLS, inspectAuthPage, serviceForUrl } from './auth-flow.mjs'
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdir as mkdirAsync, rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises'
 import http from 'node:http'
 import crypto from 'node:crypto'
 import { dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
@@ -86,7 +87,17 @@ function ensureDownloadedIndexLoaded() {
   }
 }
 
-function persistDownloadedIndex() {
+let persistDownloadsTimer = null
+let downloadedIndexDirty = false
+let persistDownloadsGeneration = 0
+
+function flushDownloadedIndexSync() {
+  if (persistDownloadsTimer) {
+    clearTimeout(persistDownloadsTimer)
+    persistDownloadsTimer = null
+  }
+  if (!downloadedIndexDirty) return
+  downloadedIndexDirty = false
   try {
     mkdirSync(app.getPath('userData'), { recursive: true })
     const out = Object.fromEntries(downloadedIndexByUrl.entries())
@@ -100,6 +111,32 @@ function persistDownloadedIndex() {
   } catch {
     /* non-fatal cache write */
   }
+}
+
+function persistDownloadedIndex() {
+  downloadedIndexDirty = true
+  if (persistDownloadsTimer) return
+  const gen = persistDownloadsGeneration
+  persistDownloadsTimer = setTimeout(async () => {
+    persistDownloadsTimer = null
+    if (!downloadedIndexDirty || gen !== persistDownloadsGeneration) return
+    downloadedIndexDirty = false
+    try {
+      await mkdirAsync(app.getPath('userData'), { recursive: true })
+      const stamp = `${process.pid}.${Date.now()}`
+      const outJson = JSON.stringify(Object.fromEntries(downloadedIndexByUrl.entries()))
+      const metaJson = JSON.stringify(Object.fromEntries(downloadedMetaByUrl.entries()))
+      if (gen !== persistDownloadsGeneration) return
+      const temp = `${downloadedIndexFile()}.${stamp}.tmp`
+      await writeFileAsync(temp, outJson, { mode: 0o600 })
+      await renameAsync(temp, downloadedIndexFile())
+      const metaTemp = `${downloadedMetaFile()}.${stamp}.tmp`
+      await writeFileAsync(metaTemp, metaJson, { mode: 0o600 })
+      await renameAsync(metaTemp, downloadedMetaFile())
+    } catch {
+      /* non-fatal cache write */
+    }
+  }, 600)
 }
 let tray = null
 let desktopPrefsCache
@@ -251,6 +288,11 @@ async function resetAccountSessions() {
   // Destroy old documents before clearing cookies: a late callback must not
   // recreate the signed-out account's session or update a replacement record.
   auth.reset()
+  persistDownloadsGeneration += 1
+  downloadedIndexDirty = false
+  if (persistDownloadsTimer) { clearTimeout(persistDownloadsTimer); persistDownloadsTimer = null }
+  cachedStorageScan = null
+  verifiedExistsCache.clear()
   sessionDownloadedPaths.clear()
   downloadedIndexByUrl.clear()
   downloadedMetaByUrl.clear()
@@ -535,6 +577,9 @@ function attachConnector(win, record) {
           auth.update(record.site, 'connected', '已验证官方登录会话')
           if (!record.browse && win.isVisible()) win.hide()
         }
+        if (!win.isVisible() && !win.webContents.isLoading()) {
+          try { win.webContents.setBackgroundThrottling(true) } catch { /* ignore */ }
+        }
         // Use the student's official MyWeekly timetable after Portal/SIS SSO.
         // PeopleSoft's weekly view can contain a different set of meetings.
         if (record?.site === 'sis' && !record.browse && new URL(current).hostname === 'sis-main.hku.hk') {
@@ -642,11 +687,30 @@ function attachConnector(win, record) {
     const frame = webFrameMain.fromId(processId, routingId)
     if (frame && isAllowedUrl(frame.url) && serviceForUrl(frame.url) === record.site) void publishPage(frame)
   })
-  const timer = setInterval(check, AUTH_TIMING.poll)
+  let lastIdlePollAt = 0
+  const timer = setInterval(() => {
+    const isIdleConnected =
+      record?.state === 'connected' &&
+      !win.isDestroyed() &&
+      !win.isVisible() &&
+      !win.webContents.isLoading() &&
+      auth.active !== record.site &&
+      !record.revalidate
+    if (isIdleConnected) {
+      const now = Date.now()
+      if (now - lastIdlePollAt < Math.max(AUTH_TIMING.poll * 4, 2000)) return
+      lastIdlePollAt = now
+    }
+    void check()
+  }, AUTH_TIMING.poll)
+  win.on('show', () => {
+    try { win.webContents.setBackgroundThrottling(false) } catch { /* ignore */ }
+  })
   windowFlows.set(win, {
     restart({ resume = false } = {}) {
       invalidate()
       startedAt = Date.now()
+      try { win.webContents.setBackgroundThrottling(false) } catch { /* ignore */ }
       if (!resume) { resumedService = false; allowCredentials = true; attempts.clear() }
       // Do not inspect synchronously: startServiceLogin may still navigate.
       queueMicrotask(check)
@@ -948,6 +1012,168 @@ function isAllowedMaterialFile(targetPath) {
 }
 
 const activeDownloadControllers = new Map()
+let cachedStorageScan = null
+const verifiedExistsCache = new Map()
+
+function fastPathExists(targetPath) {
+  if (!targetPath || typeof targetPath !== 'string') return false
+  const now = Date.now()
+  const hit = verifiedExistsCache.get(targetPath)
+  if (hit && now - hit.at < 8_000) return hit.ok
+  const ok = existsSync(targetPath)
+  if (verifiedExistsCache.size > 4000) verifiedExistsCache.clear()
+  verifiedExistsCache.set(targetPath, { at: now, ok })
+  return ok
+}
+
+function markPathCreated(targetPath) {
+  if (!targetPath) return
+  const now = Date.now()
+  verifiedExistsCache.set(targetPath, { at: now, ok: true })
+  verifiedExistsCache.set(resolvePath(targetPath), { at: now, ok: true })
+  cachedStorageScan = null
+}
+
+// Electron 44 session.fetch(..., { redirect: 'manual' }) aborts 3xx redirects
+// with 'Error: Redirect was cancelled'. Use net.request with manual redirect
+// interception so per-hop host verification and streaming bodies both work.
+function createAuthenticatedFetcher(targetSession, timeoutMs = 120_000, parentController = null) {
+  return (targetUrl, reqOptions = {}) => new Promise((resolve, reject) => {
+    const signal = parentController
+      ? AbortSignal.any([parentController.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs)
+    if (signal.aborted) {
+      const abortErr = new Error('已取消下载')
+      abortErr.name = 'AbortError'
+      abortErr.code = 'ABORT_ERR'
+      reject(abortErr)
+      return
+    }
+    const method = reqOptions?.method || 'GET'
+    let req
+    try {
+      req = net.request({ url: targetUrl, method, session: targetSession, redirect: 'manual' })
+    } catch (err) {
+      reject(err)
+      return
+    }
+    let settled = false
+    let activeResp = null
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      try { req.abort() } catch { /* ignore */ }
+      try { activeResp?.destroy?.() } catch { /* ignore */ }
+      if (!settled) {
+        settled = true
+        cleanup()
+        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
+        if (parentController?.signal.aborted) {
+          abortErr.name = 'AbortError'
+          abortErr.code = 'ABORT_ERR'
+        }
+        reject(abortErr)
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    const toHeaders = rawHeaders => {
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(rawHeaders || {})) {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (typeof item === 'string') headers.append(k, item)
+          }
+        } else if (typeof v === 'string') {
+          headers.set(k, v)
+        }
+      }
+      return headers
+    }
+
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      const headers = toHeaders(responseHeaders)
+      if (!headers.has('location') && redirectUrl) headers.set('location', redirectUrl)
+      resolve({
+        status: statusCode,
+        ok: false,
+        url: targetUrl,
+        headers,
+        body: { cancel: async () => {} },
+        text: async () => '',
+      })
+      try { req.abort() } catch { /* ignore */ }
+    })
+
+    req.on('response', resp => {
+      if (settled) {
+        try { resp.destroy?.() } catch { /* ignore */ }
+        return
+      }
+      settled = true
+      activeResp = resp
+      const status = resp.statusCode || 0
+      const headers = toHeaders(resp.headers)
+      let consumed = false
+      const cancelBody = async () => {
+        if (consumed) return
+        consumed = true
+        cleanup()
+        try { resp.destroy?.() } catch { /* ignore */ }
+      }
+      resp.once('end', cleanup)
+      resp.once('close', cleanup)
+      resp.once('error', cleanup)
+      resolve({
+        status,
+        ok: status >= 200 && status < 300,
+        url: targetUrl,
+        headers,
+        nodeStream: resp,
+        body: { cancel: cancelBody },
+        text: async () => {
+          if (consumed) return ''
+          consumed = true
+          try {
+            const chunks = []
+            let total = 0
+            for await (const chunk of resp) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              total += buf.length
+              if (total > 8 * 1024 * 1024) break
+              chunks.push(buf)
+            }
+            return Buffer.concat(chunks).toString('utf8')
+          } finally {
+            cleanup()
+          }
+        },
+      })
+    })
+
+    req.on('error', err => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (signal.aborted) {
+        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
+        if (parentController?.signal.aborted) {
+          abortErr.name = 'AbortError'
+          abortErr.code = 'ABORT_ERR'
+        }
+        reject(abortErr)
+        return
+      }
+      reject(err)
+    })
+
+    req.end()
+  })
+}
 
 function canonicalMaterialUrlKey(rawUrl) {
   try {
@@ -995,131 +1221,125 @@ async function performMoodleDownloadOnce(rawRequest, controller) {
     : undefined
 
   const authenticated = session.fromPartition('persist:myhku-hku')
-  let parser = null
-  const getParseHtml = async (html, base) => {
-    if (!parser || parser.isDestroyed()) {
-      parser = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
-      await parser.loadURL('about:blank')
-    }
-    return parser.webContents.executeJavaScript(`(${fileLinksFromHtml.toString()})(${JSON.stringify(html)}, ${JSON.stringify(base)})`)
+  const fetchPage = createAuthenticatedFetcher(authenticated, 120_000, controller)
+  if (taskId) {
+    emitDownloadProgress({ taskId, url, phase: 'resolving', fileIndex: 0, fileCount: 0, transferredBytes: 0, targetDir: directory })
   }
-  const makeSignal = (ms) => controller ? AbortSignal.any([controller.signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms)
-  try {
-    if (taskId) {
-      emitDownloadProgress({ taskId, url, phase: 'resolving', fileIndex: 0, fileCount: 0, transferredBytes: 0, targetDir: directory })
+  const urls = await resolveMoodleDownloads(url, fetchPage, fileLinksFromHtml)
+  ensureDownloadedIndexLoaded()
+  const paths = []
+  const files = []
+  let lastFailure = null
+  let completedBytes = 0
+  let lastEmitAt = 0
+  let lastEmitBytes = -1
+  let lastEmitFileIdx = -1
+  for (let idx = 0; idx < urls.length; idx++) {
+    if (controller?.signal.aborted) {
+      const abortErr = new Error('已取消下载')
+      abortErr.code = 'ABORT_ERR'
+      throw abortErr
     }
-    const fetchPage = value => authenticated.fetch(value, { redirect: 'manual', signal: makeSignal(120_000) })
-    const urls = await resolveMoodleDownloads(url, fetchPage, getParseHtml)
-    ensureDownloadedIndexLoaded()
-    const paths = []
-    const files = []
-    let lastFailure = null
-    let completedBytes = 0
-    let lastEmitAt = 0
-    for (let idx = 0; idx < urls.length; idx++) {
-      if (controller?.signal.aborted) {
+    try {
+      const detail = await saveMoodleDownload(urls[idx], directory, fetchPage, {
+        course: isObjectReq ? rawRequest.course : '',
+        title: isObjectReq ? rawRequest.title : '',
+        organizeMode,
+        replaceExisting,
+        targetFilePath: urls.length === 1 && idx === 0 ? safeTargetFile : undefined,
+        returnDetailed: true,
+        signal: controller?.signal,
+        onProgress: info => {
+          if (!taskId) return
+          const now = Date.now()
+          const isCompleteChunk = Boolean(info.totalBytes && info.writtenBytes >= info.totalBytes)
+          const isNewFile = lastEmitFileIdx !== idx
+          if (!isNewFile && !isCompleteChunk) {
+            if (now - lastEmitAt < 250 || info.writtenBytes - lastEmitBytes < 32 * 1024) return
+          }
+          lastEmitAt = now
+          lastEmitBytes = info.writtenBytes
+          lastEmitFileIdx = idx
+          emitDownloadProgress({
+            taskId,
+            url,
+            phase: 'downloading',
+            fileIndex: idx + 1,
+            fileCount: urls.length,
+            currentFilename: info.filename,
+            transferredBytes: completedBytes + info.writtenBytes,
+            totalBytes: urls.length === 1 ? info.totalBytes : undefined,
+            targetDir: info.targetDir || directory,
+          })
+        },
+      })
+      completedBytes += detail.size || 0
+      sessionDownloadedPaths.add(detail.path)
+      sessionDownloadedPaths.add(resolvePath(detail.path))
+      markPathCreated(detail.path)
+      paths.push(detail.path)
+      files.push(detail)
+    } catch (fileErr) {
+      if (controller?.signal.aborted || fileErr?.name === 'AbortError' || fileErr?.code === 'ABORT_ERR') {
         const abortErr = new Error('已取消下载')
         abortErr.code = 'ABORT_ERR'
         throw abortErr
       }
-      try {
-        const detail = await saveMoodleDownload(urls[idx], directory, fetchPage, {
-          course: isObjectReq ? rawRequest.course : '',
-          title: isObjectReq ? rawRequest.title : '',
-          organizeMode,
-          replaceExisting,
-          targetFilePath: urls.length === 1 && idx === 0 ? safeTargetFile : undefined,
-          returnDetailed: true,
-          signal: controller?.signal,
-          onProgress: info => {
-            if (!taskId) return
-            const now = Date.now()
-            if (info.writtenBytes > 0 && now - lastEmitAt < 100 && (!info.totalBytes || info.writtenBytes < info.totalBytes)) return
-            lastEmitAt = now
-            emitDownloadProgress({
-              taskId,
-              url,
-              phase: 'downloading',
-              fileIndex: idx + 1,
-              fileCount: urls.length,
-              currentFilename: info.filename,
-              transferredBytes: completedBytes + info.writtenBytes,
-              totalBytes: urls.length === 1 ? info.totalBytes : undefined,
-              targetDir: info.targetDir || directory,
-            })
-          },
-        })
-        completedBytes += detail.size || 0
-        sessionDownloadedPaths.add(detail.path)
-        sessionDownloadedPaths.add(resolvePath(detail.path))
-        paths.push(detail.path)
-        files.push(detail)
-      } catch (fileErr) {
-        if (controller?.signal.aborted || fileErr?.name === 'AbortError' || fileErr?.code === 'ABORT_ERR') {
-          const abortErr = new Error('已取消下载')
-          abortErr.code = 'ABORT_ERR'
-          throw abortErr
-        }
-        lastFailure = fileErr
-        if (urls.length === 1) throw fileErr
-      }
+      lastFailure = fileErr
+      if (urls.length === 1) throw fileErr
     }
-    if (!paths.length && lastFailure) throw lastFailure
-    const signature = files.map(f => f.signature || '').join(';;')
-    if (paths.length) {
-      const canonicalKey = canonicalMaterialUrlKey(url)
-      downloadedIndexByUrl.set(url, paths)
-      if (canonicalKey && canonicalKey !== url) downloadedIndexByUrl.set(canonicalKey, paths)
-      const first = files[0] || {}
-      const metaRecord = {
-        paths,
-        signature,
-        files: files.map(f => ({
-          path: f.path,
-          filename: f.filename,
-          canonicalUrl: f.canonicalUrl,
-          ...(f.etag ? { etag: f.etag } : {}),
-          ...(f.cleanEtag ? { cleanEtag: f.cleanEtag } : {}),
-          ...(f.lastModified ? { lastModified: f.lastModified } : {}),
-          ...(f.size !== undefined ? { size: f.size } : {}),
-          ...(f.sha1 ? { sha1: f.sha1 } : {}),
-          ...(f.sha256 ? { sha256: f.sha256 } : {}),
-          ...(f.revision !== undefined ? { revision: f.revision } : {}),
-        })),
-        ...(first.etag ? { etag: first.etag } : {}),
-        ...(first.lastModified ? { lastModified: first.lastModified } : {}),
-        ...(first.size !== undefined ? { contentLength: first.size } : {}),
-        ...(first.sha256 ? { sha256: first.sha256 } : {}),
-        ...(first.revision !== undefined ? { revision: first.revision } : {}),
-        ...(first.filename ? { filename: first.filename } : {}),
-        updatedAt: new Date().toISOString(),
-      }
-      downloadedMetaByUrl.set(url, metaRecord)
-      if (canonicalKey && canonicalKey !== url) downloadedMetaByUrl.set(canonicalKey, metaRecord)
-      persistDownloadedIndex()
-    }
-    if (taskId) {
-      emitDownloadProgress({
-        taskId,
-        url,
-        phase: 'completed',
-        fileIndex: files.length,
-        fileCount: urls.length,
-        transferredBytes: completedBytes,
-        totalBytes: completedBytes,
-        targetDir: directory,
-      })
-    }
-    return {
-      count: paths.length,
+  }
+  if (!paths.length && lastFailure) throw lastFailure
+  const signature = files.map(f => f.signature || '').join(';;')
+  if (paths.length) {
+    const canonicalKey = canonicalMaterialUrlKey(url)
+    downloadedIndexByUrl.set(url, paths)
+    if (canonicalKey && canonicalKey !== url) downloadedIndexByUrl.set(canonicalKey, paths)
+    const first = files[0] || {}
+    const metaRecord = {
       paths,
-      directory,
       signature,
-      totalBytes: completedBytes,
-      files: files.map(f => ({ path: f.path, filename: f.filename, courseFolder: f.courseFolder, categoryFolder: f.categoryFolder, size: f.size })),
+      files: files.map(f => ({
+        path: f.path,
+        filename: f.filename,
+        canonicalUrl: f.canonicalUrl,
+        ...(f.etag ? { etag: f.etag } : {}),
+        ...(f.cleanEtag ? { cleanEtag: f.cleanEtag } : {}),
+        ...(f.lastModified ? { lastModified: f.lastModified } : {}),
+        ...(f.size !== undefined ? { size: f.size } : {}),
+        ...(f.sha1 ? { sha1: f.sha1 } : {}),
+        ...(f.revision !== undefined ? { revision: f.revision } : {}),
+      })),
+      ...(first.etag ? { etag: first.etag } : {}),
+      ...(first.lastModified ? { lastModified: first.lastModified } : {}),
+      ...(first.size !== undefined ? { contentLength: first.size } : {}),
+      ...(first.revision !== undefined ? { revision: first.revision } : {}),
+      ...(first.filename ? { filename: first.filename } : {}),
+      updatedAt: new Date().toISOString(),
     }
-  } finally {
-    if (parser && !parser.isDestroyed()) parser.destroy()
+    downloadedMetaByUrl.set(url, metaRecord)
+    if (canonicalKey && canonicalKey !== url) downloadedMetaByUrl.set(canonicalKey, metaRecord)
+    persistDownloadedIndex()
+  }
+  if (taskId) {
+    emitDownloadProgress({
+      taskId,
+      url,
+      phase: 'completed',
+      fileIndex: files.length,
+      fileCount: urls.length,
+      transferredBytes: completedBytes,
+      totalBytes: completedBytes,
+      targetDir: directory,
+    })
+  }
+  return {
+    count: paths.length,
+    paths,
+    directory,
+    signature,
+    totalBytes: completedBytes,
+    files: files.map(f => ({ path: f.path, filename: f.filename, courseFolder: f.courseFolder, categoryFolder: f.categoryFolder, size: f.size })),
   }
 }
 
@@ -1178,7 +1398,7 @@ handleDashboard('myhku-get-downloaded-index', async () => {
   ensureDownloadedIndexLoaded()
   const out = {}
   for (const [key, list] of downloadedIndexByUrl.entries()) {
-    const valid = list.filter(p => existsSync(p))
+    const valid = list.filter(p => fastPathExists(p))
     if (valid.length) out[key] = valid
   }
   return out
@@ -1195,6 +1415,7 @@ handleDashboard('myhku-set-storage-config', (_event, value) => {
       mkdirSync(trimmed, { recursive: true })
     }
     next.storageDir = trimmed
+    cachedStorageScan = null
   }
   if (value?.organizeMode !== undefined) {
     next.organizeMode = normalizeOrganizeMode(value.organizeMode)
@@ -1219,6 +1440,7 @@ handleDashboard('myhku-choose-storage-dir', async (_event, options) => {
   }
   const chosenDir = resolvePath(picked.filePaths[0])
   mkdirSync(chosenDir, { recursive: true })
+  cachedStorageScan = null
   if (options?.apply !== false) {
     saveDesktopPrefs({
       storageDir: chosenDir,
@@ -1239,14 +1461,22 @@ handleDashboard('myhku-open-storage-dir', async () => {
 handleDashboard('myhku-scan-storage-dir', async () => {
   ensureDownloadedIndexLoaded()
   const cfg = getStorageConfigState()
-  const scanned = await scanStorageDirectory(cfg.effectiveDir)
+  const now = Date.now()
+  let scanned
+  if (cachedStorageScan && cachedStorageScan.dir === cfg.effectiveDir && now - cachedStorageScan.at < 4_000) {
+    scanned = cachedStorageScan.result
+  } else {
+    scanned = await scanStorageDirectory(cfg.effectiveDir)
+    cachedStorageScan = { dir: cfg.effectiveDir, at: Date.now(), result: scanned }
+  }
   for (const item of scanned.files) {
     sessionDownloadedPaths.add(item.path)
     sessionDownloadedPaths.add(resolvePath(item.path))
+    verifiedExistsCache.set(item.path, { at: now, ok: true })
   }
   const downloadedMeta = {}
   for (const [url, meta] of downloadedMetaByUrl.entries()) {
-    const validPaths = Array.isArray(meta.paths) ? meta.paths.filter(p => existsSync(p)) : []
+    const validPaths = Array.isArray(meta.paths) ? meta.paths.filter(p => fastPathExists(p)) : []
     downloadedMeta[url] = { ...meta, paths: validPaths }
   }
   return { ...scanned, downloadedMeta }
@@ -1260,95 +1490,83 @@ handleDashboard('myhku-check-resource-updates', async (_event, rawItems) => {
     const canonical = canonicalMaterialUrlKey(entry.url)
     const savedMeta = downloadedMetaByUrl.get(entry.url) || downloadedMetaByUrl.get(canonical)
     const indexedPaths = downloadedIndexByUrl.get(entry.url) || downloadedIndexByUrl.get(canonical)
-    const hasValidSavedPath = (Array.isArray(savedMeta?.paths) && savedMeta.paths.some(p => existsSync(p))) ||
-      (Array.isArray(indexedPaths) && indexedPaths.some(p => existsSync(p)))
+    const hasValidSavedPath = (Array.isArray(savedMeta?.paths) && savedMeta.paths.some(p => fastPathExists(p))) ||
+      (Array.isArray(indexedPaths) && indexedPaths.some(p => fastPathExists(p)))
     const hasDiskMatch = Boolean(entry.hasLocalCopy || typeof entry.localSize === 'number' || typeof entry.localMtimeMs === 'number')
     return hasValidSavedPath || hasDiskMatch
   })
   if (!probeTargets.length) return {}
 
   const authenticated = session.fromPartition('persist:myhku-hku')
-  let parser = null
-  const parseHtml = async (html, base) => {
-    if (!parser || parser.isDestroyed()) {
-      parser = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
-      await parser.loadURL('about:blank')
-    }
-    return parser.webContents.executeJavaScript(`(${fileLinksFromHtml.toString()})(${JSON.stringify(html)}, ${JSON.stringify(base)})`)
-  }
+  const fetchPage = createAuthenticatedFetcher(authenticated, 20_000)
   const out = {}
   let dirtyMeta = false
-  try {
-    const fetchPage = value => authenticated.fetch(value, { redirect: 'manual', signal: AbortSignal.timeout(20_000) })
-    const queue = [...probeTargets]
-    const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
-      while (queue.length) {
-        while (activeDownloadControllers.size > 0) {
-          await new Promise(resolve => setTimeout(resolve, 250))
-        }
-        const entry = queue.shift()
-        if (!entry) break
-        try {
-          const canonical = canonicalMaterialUrlKey(entry.url)
-          const savedMeta = downloadedMetaByUrl.get(entry.url) || downloadedMetaByUrl.get(canonical)
-          const probe = await probeMoodleResource(entry.url, fetchPage, parseHtml)
-          const first = probe.files[0] || {}
-          let localSha1
-          if (!savedMeta && probe.files.length === 1 && entry.localPath && isAllowedMaterialFile(entry.localPath) && existsSync(entry.localPath)) {
-            if (first.cleanEtag && /^[0-9a-f]{40}$/i.test(first.cleanEtag)) {
-              localSha1 = await computeFileSha1(resolvePath(entry.localPath))
-            }
-          }
-          const verdict = evaluateRemoteResourceUpdate({
-            probe,
-            savedMeta,
-            localFile: (typeof entry.localSize === 'number' || typeof entry.localMtimeMs === 'number' || localSha1)
-              ? { path: entry.localPath, size: entry.localSize, mtimeMs: entry.localMtimeMs, sha1: localSha1 }
-              : undefined,
-          })
-          if (verdict.verifiedIdentical && entry.localPath && isAllowedMaterialFile(entry.localPath)) {
-            const resolvedLocal = resolvePath(entry.localPath)
-            const backfilled = {
-              paths: [resolvedLocal],
-              signature: probe.signature,
-              files: [{
-                path: resolvedLocal,
-                filename: first.filename,
-                canonicalUrl: first.canonicalUrl,
-                ...(first.etag ? { etag: first.etag } : {}),
-                ...(first.cleanEtag ? { cleanEtag: first.cleanEtag } : {}),
-                ...(first.lastModified ? { lastModified: first.lastModified } : {}),
-                ...(typeof entry.localSize === 'number' ? { size: entry.localSize } : {}),
-                ...(localSha1 ? { sha1: localSha1 } : {}),
-                ...(first.revision !== undefined ? { revision: first.revision } : {}),
-              }],
-              updatedAt: probe.checkedAt,
-            }
-            downloadedMetaByUrl.set(entry.url, backfilled)
-            if (canonical && canonical !== entry.url) downloadedMetaByUrl.set(canonical, backfilled)
-            dirtyMeta = true
-          }
-          out[entry.id || entry.url] = {
-            signature: probe.signature,
-            ...(first.filename ? { filename: first.filename } : {}),
-            ...(first.revision !== undefined ? { revision: first.revision } : {}),
-            ...(first.lastModified ? { lastModified: first.lastModified } : {}),
-            ...(first.contentLength !== undefined ? { contentLength: first.contentLength } : {}),
-            hasRemoteUpdate: Boolean(verdict.hasRemoteUpdate),
-            ...(verdict.reason ? { reason: verdict.reason } : {}),
-            checkedAt: probe.checkedAt,
-          }
-        } catch {
-          /* individual unreachable or non-file URL skipped */
-        }
+  const queue = [...probeTargets]
+  const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
+    while (queue.length) {
+      while (activeDownloadControllers.size > 0) {
+        await new Promise(resolve => setTimeout(resolve, 250))
       }
-    })
-    await Promise.all(workers)
-    if (dirtyMeta) persistDownloadedIndex()
-    return out
-  } finally {
-    if (parser && !parser.isDestroyed()) parser.destroy()
-  }
+      const entry = queue.shift()
+      if (!entry) break
+      try {
+        const canonical = canonicalMaterialUrlKey(entry.url)
+        const savedMeta = downloadedMetaByUrl.get(entry.url) || downloadedMetaByUrl.get(canonical)
+        const probe = await probeMoodleResource(entry.url, fetchPage, fileLinksFromHtml)
+        const first = probe.files[0] || {}
+        let localSha1
+        if (!savedMeta && probe.files.length === 1 && entry.localPath && isAllowedMaterialFile(entry.localPath) && fastPathExists(entry.localPath)) {
+          if (first.cleanEtag && /^[0-9a-f]{40}$/i.test(first.cleanEtag)) {
+            localSha1 = await computeFileSha1(resolvePath(entry.localPath))
+          }
+        }
+        const verdict = evaluateRemoteResourceUpdate({
+          probe,
+          savedMeta,
+          localFile: (typeof entry.localSize === 'number' || typeof entry.localMtimeMs === 'number' || localSha1)
+            ? { path: entry.localPath, size: entry.localSize, mtimeMs: entry.localMtimeMs, sha1: localSha1 }
+            : undefined,
+        })
+        if (verdict.verifiedIdentical && entry.localPath && isAllowedMaterialFile(entry.localPath)) {
+          const resolvedLocal = resolvePath(entry.localPath)
+          const backfilled = {
+            paths: [resolvedLocal],
+            signature: probe.signature,
+            files: [{
+              path: resolvedLocal,
+              filename: first.filename,
+              canonicalUrl: first.canonicalUrl,
+              ...(first.etag ? { etag: first.etag } : {}),
+              ...(first.cleanEtag ? { cleanEtag: first.cleanEtag } : {}),
+              ...(first.lastModified ? { lastModified: first.lastModified } : {}),
+              ...(typeof entry.localSize === 'number' ? { size: entry.localSize } : {}),
+              ...(localSha1 ? { sha1: localSha1 } : {}),
+              ...(first.revision !== undefined ? { revision: first.revision } : {}),
+            }],
+            updatedAt: probe.checkedAt,
+          }
+          downloadedMetaByUrl.set(entry.url, backfilled)
+          if (canonical && canonical !== entry.url) downloadedMetaByUrl.set(canonical, backfilled)
+          dirtyMeta = true
+        }
+        out[entry.id || entry.url] = {
+          signature: probe.signature,
+          ...(first.filename ? { filename: first.filename } : {}),
+          ...(first.revision !== undefined ? { revision: first.revision } : {}),
+          ...(first.lastModified ? { lastModified: first.lastModified } : {}),
+          ...(first.contentLength !== undefined ? { contentLength: first.contentLength } : {}),
+          hasRemoteUpdate: Boolean(verdict.hasRemoteUpdate),
+          ...(verdict.reason ? { reason: verdict.reason } : {}),
+          checkedAt: probe.checkedAt,
+        }
+      } catch {
+        /* individual unreachable or non-file URL skipped */
+      }
+    }
+  })
+  await Promise.all(workers)
+  if (dirtyMeta) persistDownloadedIndex()
+  return out
 })
 
 handleDashboard('myhku-open-downloaded-file', async (_event, targetPath) => {
@@ -1541,9 +1759,13 @@ handleDashboard('myhku-set-desktop-prefs', (_event, value) => ({
 
 handleDashboard('myhku-update-tray-summary', (_event, value) => {
   if (value && typeof value === 'object') {
-    traySummary.nextClass = typeof value.nextClass === 'string' ? value.nextClass.slice(0, 120) : ''
-    traySummary.nextDdl = typeof value.nextDdl === 'string' ? value.nextDdl.slice(0, 120) : ''
-    refreshTrayMenu()
+    const nextClass = typeof value.nextClass === 'string' ? value.nextClass.slice(0, 120) : ''
+    const nextDdl = typeof value.nextDdl === 'string' ? value.nextDdl.slice(0, 120) : ''
+    if (nextClass !== traySummary.nextClass || nextDdl !== traySummary.nextDdl) {
+      traySummary.nextClass = nextClass
+      traySummary.nextDdl = nextDdl
+      refreshTrayMenu()
+    }
   }
   return true
 })
@@ -1568,6 +1790,7 @@ app.on('window-all-closed', () => {
 })
 app.on('before-quit', () => {
   quitting = true
+  flushDownloadedIndexSync()
   if (tray) {
     try { tray.destroy() } catch { /* ignore */ }
     tray = null

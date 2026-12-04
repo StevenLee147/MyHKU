@@ -39,8 +39,101 @@ function verifiedRedirectDownloadUrl(rawHref) {
   throw extErr
 }
 
-// Runs in an isolated DOM parser. No remote HTML is inserted into the page.
+function decodeHtmlEntities(raw) {
+  return String(raw || '')
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number(dec)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16)
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _
+    })
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#0*39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+}
+
+function readHtmlTagAttr(attrsText, attrName) {
+  const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `]+))`, 'i')
+  const m = attrsText.match(re)
+  if (!m) return ''
+  return decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '').trim()
+}
+
+function extractFileLinksFromHtmlFast(html, base) {
+  const stripped = String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(?:script|style|noscript|template)\b[^>]*>[\s\S]*?<\/(?:script|style|noscript|template)>/gi, '')
+  for (const inputMatch of stripped.matchAll(/<input\b([^>]*)>/gi)) {
+    if (readHtmlTagAttr(inputMatch[1], 'type').toLowerCase() === 'password') return []
+  }
+  const parseScope = fragment => {
+    const candidates = []
+    for (const m of fragment.matchAll(/<(?:a|object|embed|iframe|video|audio|source)\b([^>]*)>/gi)) {
+      const attrs = m[1]
+      const rawVal = readHtmlTagAttr(attrs, 'href') || readHtmlTagAttr(attrs, 'data') || readHtmlTagAttr(attrs, 'src')
+      if (!rawVal) continue
+      try {
+        const url = new URL(rawVal, base)
+        if (url.protocol === 'https:' && url.hostname === 'moodle.hku.hk' &&
+            /^\/(?:(?:webservice\/)?pluginfile\.php\/|draftfile\.php\/|mod\/folder\/download_folder\.php$)/.test(url.pathname)) {
+          candidates.push(url.href)
+        }
+      } catch { /* ignore */ }
+    }
+    for (const m of fragment.matchAll(/<img\b([^>]*)>/gi)) {
+      const rawVal = readHtmlTagAttr(m[1], 'src')
+      if (!rawVal) continue
+      try {
+        const url = new URL(rawVal, base)
+        if (url.protocol === 'https:' && url.hostname === 'moodle.hku.hk' &&
+            /^\/(?:webservice\/)?pluginfile\.php\/[^?#]*\/mod_(?:resource|folder|page|book)\//i.test(url.pathname)) {
+          candidates.push(url.href)
+        }
+      } catch { /* ignore */ }
+    }
+    const unique = [...new Set(candidates)]
+    const directFiles = unique.filter(href => {
+      try { return !new URL(href).pathname.endsWith('/download_folder.php') } catch { return true }
+    })
+    if (directFiles.length > 0) return directFiles
+    if (unique.length > 0) return unique
+    for (const formMatch of fragment.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+      const actionRaw = readHtmlTagAttr(formMatch[1], 'action')
+      if (!actionRaw || !actionRaw.includes('/mod/folder/download_folder.php')) continue
+      try {
+        const actionUrl = new URL(actionRaw, base)
+        let idVal = ''
+        for (const inMatch of formMatch[2].matchAll(/<input\b([^>]*)>/gi)) {
+          if (readHtmlTagAttr(inMatch[1], 'name') === 'id') {
+            idVal = readHtmlTagAttr(inMatch[1], 'value')
+            if (idVal) break
+          }
+        }
+        if (actionUrl.protocol === 'https:' && actionUrl.hostname === 'moodle.hku.hk' && idVal) {
+          actionUrl.searchParams.set('id', idVal)
+          return [actionUrl.href]
+        }
+      } catch { /* ignore */ }
+    }
+    return []
+  }
+  const scopeMatch = stripped.match(/<[a-z0-9]+\b[^>]*(?:\bid\s*=\s*["']?region-main["'\s>]|\brole\s*=\s*["']?main["'\s>]|\bclass\s*=\s*["'][^"']*\b(?:resourcecontent|foldertree|generalbox)\b[^"']*["'])/i)
+  if (scopeMatch && typeof scopeMatch.index === 'number') {
+    const scoped = parseScope(stripped.slice(scopeMatch.index))
+    if (scoped.length > 0) return scoped
+  }
+  return parseScope(stripped)
+}
+
+// Runs in an isolated parser without inserting remote HTML into any live page.
 export function fileLinksFromHtml(html, base) {
+  if (typeof DOMParser === 'undefined') {
+    return extractFileLinksFromHtmlFast(html, base)
+  }
   const doc = new DOMParser().parseFromString(html, 'text/html')
   if (doc.querySelector('input[type="password"]')) return []
   const mainScope = doc.querySelector('#region-main, [role="main"], .resourcecontent, .foldertree, .box.generalbox') || doc
@@ -82,15 +175,15 @@ export function fileLinksFromHtml(html, base) {
   return []
 }
 
-async function fetchMoodleFile(value, fetchPage) {
+async function fetchMoodleFile(value, fetchPage, reqOptions) {
   let target = verifiedRedirectDownloadUrl(value)
   if (target.hostname === 'moodle.hku.hk') target = moodleDownloadUrl(target.href)
   let response
   for (let hop = 0; hop < 8; hop++) {
-    response = await fetchPage(target.href)
+    response = reqOptions ? await fetchPage(target.href, reqOptions) : await fetchPage(target.href)
     if (![301, 302, 303, 307, 308].includes(response.status)) break
     const next = response.headers.get('location')
-    await response.body?.cancel()
+    await response.body?.cancel?.().catch(() => {})
     if (!next) throw new Error('Moodle 会话已过期，请在设置中重新连接')
     let resolvedHref
     try { resolvedHref = new URL(next, target).href } catch { throw new Error('Moodle 会话已过期，请在设置中重新连接') }
@@ -195,6 +288,8 @@ const CATEGORY_SYNONYMS = {
   'Mock Exam': ['Mock Exam', 'Past Papers'],
 }
 
+const courseSubdirCache = new Map()
+
 export function resolveCourseStorageDirectory(baseDir, options = {}) {
   const mode = options.organizeMode || 'flat'
   if (!mode || mode === 'flat' || !options.course) return { targetDir: baseDir, courseFolder: '', categoryFolder: '' }
@@ -204,7 +299,18 @@ export function resolveCourseStorageDirectory(baseDir, options = {}) {
   const preferred = classifyBglisCategory(options.title, options.filename, options.url)
   let chosen = preferred
   try {
-    const entries = readdirSync(courseDir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => e.name)
+    const now = Date.now()
+    const cached = courseSubdirCache.get(courseDir)
+    let entries
+    if (cached && now - cached.at < 2000) {
+      entries = cached.entries
+    } else {
+      entries = readdirSync(courseDir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => e.name)
+      if (entries.length > 0) {
+        if (courseSubdirCache.size > 128) courseSubdirCache.clear()
+        courseSubdirCache.set(courseDir, { at: now, entries })
+      }
+    }
     if (entries.length) {
       const norm = s => s.toLowerCase().replace(/[\s_-]+/g, '')
       const candidates = CATEGORY_SYNONYMS[preferred] || [preferred]
@@ -317,13 +423,31 @@ function extractResponseFileMeta(response, finalUrl) {
   return { filename, canonicalUrl, revision, etag, cleanEtag, lastModified, contentLength, wireLength, isIdentityEncoding, signature }
 }
 
-export async function probeMoodleResource(value, fetchPage, parseHtml) {
+export async function probeMoodleResource(value, fetchPage, parseHtml = fileLinksFromHtml) {
   const urls = await resolveMoodleDownloads(value, fetchPage, parseHtml)
   const files = []
   for (const fileUrl of urls.slice(0, 60)) {
-    const { response, finalUrl } = await fetchMoodleFile(fileUrl, fetchPage)
+    let headAttempt = null
+    try {
+      const probed = await fetchMoodleFile(fileUrl, fetchPage, { method: 'HEAD' })
+      const headType = probed.response.headers.get('content-type') || ''
+      const hasValidators = Boolean(
+        probed.response.headers.get('etag') ||
+        probed.response.headers.get('last-modified') ||
+        probed.response.headers.get('content-length'),
+      )
+      await probed.response.body?.cancel?.().catch(() => {})
+      if (!/text\/html|application\/xhtml/i.test(headType) && hasValidators) {
+        headAttempt = probed
+      }
+    } catch (err) {
+      if (err && (/会话已过期/.test(err.message) || err.code === 'EXTERNAL_LINK' || err.code === 'ABORT_ERR' || err.name === 'AbortError')) {
+        throw err
+      }
+    }
+    const { response, finalUrl } = headAttempt || await fetchMoodleFile(fileUrl, fetchPage)
     const contentType = response.headers.get('content-type') || ''
-    await response.body?.cancel().catch(() => {})
+    await response.body?.cancel?.().catch(() => {})
     if (/text\/html|application\/xhtml/i.test(contentType)) continue
     files.push(extractResponseFileMeta(response, finalUrl))
   }
@@ -467,8 +591,9 @@ async function allocateUniquePath(targetDir, filename) {
 
 export async function saveMoodleDownload(url, directory, fetchPage, options = {}) {
   const { response, finalUrl } = await fetchMoodleFile(url, fetchPage)
-  if (/text\/html|application\/xhtml/i.test(response.headers.get('content-type') || '') || !response.body) {
-    await response.body?.cancel()
+  const sourceStream = response.nodeStream || (response.body && typeof response.body.getReader === 'function' ? Readable.fromWeb(response.body) : null)
+  if (/text\/html|application\/xhtml/i.test(response.headers.get('content-type') || '') || !sourceStream) {
+    await response.body?.cancel?.().catch(() => {})
     throw new Error('服务器未返回文件，请确认 Moodle 登录状态后重试')
   }
   const meta = extractResponseFileMeta(response, finalUrl)
@@ -481,7 +606,6 @@ export async function saveMoodleDownload(url, directory, fetchPage, options = {}
     organizeMode: options.organizeMode,
   })
   await mkdir(targetDir, { recursive: true })
-  const hash = createHash('sha256')
   const sha1 = createHash('sha1')
   let writtenBytes = 0
   const totalBytes = meta.contentLength
@@ -491,7 +615,6 @@ export async function saveMoodleDownload(url, directory, fetchPage, options = {}
   }
   const tap = new Transform({
     transform(chunk, _enc, cb) {
-      hash.update(chunk)
       sha1.update(chunk)
       writtenBytes += chunk.length
       if (onProgress) onProgress({ writtenBytes, totalBytes, filename, targetDir })
@@ -500,8 +623,8 @@ export async function saveMoodleDownload(url, directory, fetchPage, options = {}
   })
   const runPipeline = dest =>
     options.signal
-      ? pipeline(Readable.fromWeb(response.body), tap, dest, { signal: options.signal })
-      : pipeline(Readable.fromWeb(response.body), tap, dest)
+      ? pipeline(sourceStream, tap, dest, { signal: options.signal })
+      : pipeline(sourceStream, tap, dest)
   let finalPath
   if (options.replaceExisting) {
     finalPath = options.targetFilePath || join(targetDir, filename)
@@ -553,7 +676,6 @@ export async function saveMoodleDownload(url, directory, fetchPage, options = {}
       courseFolder,
       categoryFolder,
       size: writtenBytes,
-      sha256: hash.digest('hex'),
       sha1: sha1.digest('hex'),
       ...meta,
     }
@@ -571,9 +693,23 @@ export function normalizeMaterialMatchKey(raw) {
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
 }
 
-const IGNORED_SCAN_DIRS = new Set(['.git', '.github', '.venv', 'venv', 'node_modules', '__pycache__', '.playwright-mcp', '.impeccable', 'tmp', 'AI Temp'])
+const IGNORED_SCAN_DIRS_LOWER = new Set([
+  '.git', '.github', '.venv', 'venv', 'env', '.env', 'conda', 'node_modules', '__pycache__',
+  '.pytest_cache', '.mypy_cache', '.ruff_cache', '.ipynb_checkpoints', '.playwright-mcp',
+  '.impeccable', '.gradle', '.idea', '.vscode', '.next', '.nuxt', '.turbo', '.cache',
+  'dist', 'dist-electron', 'build', 'out', 'target', 'release', 'coverage', 'tmp', 'temp',
+  'ai temp', 'logs', 'wandb', 'checkpoints', 'runs', 'renv', 'site-packages', 'vendor',
+  'third_party', 'obj', 'bin',
+])
 
-export async function scanStorageDirectory(storageDir, maxFiles = 5000) {
+const IGNORED_SCAN_EXTENSIONS = new Set([
+  '.part', '.tmp', '.temp', '.crdownload', '.lock', '.log', '.map', '.tsbuildinfo',
+  '.pyc', '.pyo', '.pyd', '.o', '.obj', '.dll', '.so', '.dylib', '.exe', '.pdb', '.class',
+  '.safetensors', '.pt', '.pth', '.ckpt', '.onnx', '.npy', '.npz', '.parquet', '.arrow',
+  '.db', '.sqlite', '.sqlite3', '.ldb', '.wal', '.Aux', '.aux', '.fdb_latexmk', '.fls', '.synctex',
+])
+
+export async function scanStorageDirectory(storageDir, maxFiles = 2500) {
   const root = String(storageDir || '').trim()
   if (!root) return { root: '', exists: false, courses: [], files: [] }
   let rootStat
@@ -581,35 +717,54 @@ export async function scanStorageDirectory(storageDir, maxFiles = 5000) {
   if (!rootStat.isDirectory()) return { root, exists: false, courses: [], files: [] }
   const courses = []
   const files = []
+  const MAX_FILES_PER_DIR = 350
+  const STAT_BATCH_SIZE = 24
   async function walk(currentDir, depth, courseFolder, categoryFolder) {
-    if (files.length >= maxFiles || depth > 3) return
+    if (files.length >= maxFiles || depth > 2) return
     let entries
     try { entries = await readdir(currentDir, { withFileTypes: true }) } catch { return }
+    const subdirs = []
+    const candidateFiles = []
     for (const entry of entries) {
-      if (files.length >= maxFiles) break
-      if (entry.name.startsWith('.') || IGNORED_SCAN_DIRS.has(entry.name)) continue
-      const fullPath = join(currentDir, entry.name)
+      if (entry.name.startsWith('.') || IGNORED_SCAN_DIRS_LOWER.has(entry.name.toLowerCase())) continue
       if (entry.isDirectory()) {
-        const nextCourse = depth === 0 ? entry.name : courseFolder
-        const nextCategory = depth === 1 ? entry.name : categoryFolder
-        if (depth === 0) courses.push(entry.name)
-        await walk(fullPath, depth + 1, nextCourse, nextCategory)
-      } else if (entry.isFile()) {
+        if (depth < 2) subdirs.push(entry.name)
+      } else if (entry.isFile() && candidateFiles.length < MAX_FILES_PER_DIR) {
+        const ext = extname(entry.name).toLowerCase()
+        if (IGNORED_SCAN_EXTENSIONS.has(ext)) continue
+        candidateFiles.push(entry.name)
+      }
+    }
+    for (let i = 0; i < candidateFiles.length && files.length < maxFiles; i += STAT_BATCH_SIZE) {
+      const slice = candidateFiles.slice(i, Math.min(candidateFiles.length, i + STAT_BATCH_SIZE, i + (maxFiles - files.length)))
+      const batch = await Promise.all(slice.map(async name => {
+        const fullPath = join(currentDir, name)
         try {
           const st = await stat(fullPath)
-          const rel = relative(root, fullPath)
-          files.push({
+          return {
             path: fullPath,
-            relativePath: rel,
+            relativePath: relative(root, fullPath),
             courseFolder,
             categoryFolder,
-            filename: basename(fullPath),
-            normalizedKey: normalizeMaterialMatchKey(entry.name),
+            filename: name,
+            normalizedKey: normalizeMaterialMatchKey(name),
             size: st.size,
             mtimeMs: Math.round(st.mtimeMs),
-          })
-        } catch { /* ignore transient file */ }
+          }
+        } catch {
+          return null
+        }
+      }))
+      for (const item of batch) {
+        if (item && files.length < maxFiles) files.push(item)
       }
+    }
+    for (const dirName of subdirs) {
+      if (files.length >= maxFiles) break
+      const nextCourse = depth === 0 ? dirName : courseFolder
+      const nextCategory = depth === 1 ? dirName : categoryFolder
+      if (depth === 0) courses.push(dirName)
+      await walk(join(currentDir, dirName), depth + 1, nextCourse, nextCategory)
     }
   }
   await walk(root, 0, '', '')

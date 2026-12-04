@@ -147,7 +147,20 @@ export function MaterialsPage({
   }, [refreshStorageAndLocalScan])
 
   useEffect(() => {
-    return onDownloadItemCompleted(event => {
+    let rescanTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleIdleScan = () => {
+      if (rescanTimer !== null) clearTimeout(rescanTimer)
+      rescanTimer = setTimeout(() => {
+        rescanTimer = null
+        const snap = getDownloadQueueSnapshot()
+        if (snap.activeCount + snap.queuedCount > 0) {
+          scheduleIdleScan()
+          return
+        }
+        void refreshStorageAndLocalScan()
+      }, 700)
+    }
+    const unsub = onDownloadItemCompleted(event => {
       const canonical = canonicalizeResourceUrl(event.item.url)
       setDownloadedPaths(prev => ({
         ...prev,
@@ -158,19 +171,45 @@ export function MaterialsPage({
       const synced = markResourceSynced(event.item.resourceId, event.signature)
       setNewIds(synced.newIds)
       setUpdatedMap(synced.updatedMap)
-      void refreshStorageAndLocalScan()
+      scheduleIdleScan()
     })
+    return () => {
+      unsub()
+      if (rescanTimer !== null) clearTimeout(rescanTimer)
+    }
   }, [refreshStorageAndLocalScan])
+
+  const scannedFilesByCourse = useMemo(() => {
+    const byCourse = new Map<string, ScannedCourseFileItem[]>()
+    const uncategorized: ScannedCourseFileItem[] = []
+    for (const f of scannedFiles) {
+      if (!f.courseFolder) {
+        uncategorized.push(f)
+        continue
+      }
+      const key = extractCourseCodeFolder(f.courseFolder).toLowerCase()
+      const bucket = byCourse.get(key)
+      if (bucket) bucket.push(f)
+      else byCourse.set(key, [f])
+    }
+    return { byCourse, uncategorized }
+  }, [scannedFiles])
 
   const localMatchMap = useMemo(() => {
     const map = new Map<string, ScannedCourseFileItem>()
     if (!scannedFiles.length) return map
     for (const item of snapshot.resources) {
-      const hit = matchResourceToLocalFile(item, scannedFiles)
+      const courseKey = extractCourseCodeFolder(item.course).toLowerCase()
+      const courseBucket = scannedFilesByCourse.byCourse.get(courseKey)
+      const candidates = courseBucket
+        ? (scannedFilesByCourse.uncategorized.length > 0 ? [...courseBucket, ...scannedFilesByCourse.uncategorized] : courseBucket)
+        : scannedFilesByCourse.uncategorized
+      if (!candidates.length) continue
+      const hit = matchResourceToLocalFile(item, candidates)
       if (hit) map.set(item.id, hit)
     }
     return map
-  }, [snapshot.resources, scannedFiles])
+  }, [snapshot.resources, scannedFiles.length, scannedFilesByCourse])
 
   const getSavedForItem = useCallback(
     (item: LiveResource, url?: string): string[] | undefined => {
@@ -340,7 +379,7 @@ export function MaterialsPage({
       )
     }
     return map
-  }, [snapshot.resources, query, filter, pinnedPathsKey(downloadedPaths), pinnedIds, newIds, updatedIds, getSavedForItem])
+  }, [snapshot.resources, query, filter, pinnedIds, newIds, updatedIds, getSavedForItem])
 
   const handleChooseStorageDir = async () => {
     if (!window.myhkuDesktop?.chooseStorageDirectory) {
@@ -896,7 +935,4 @@ export function MaterialsPage({
   )
 }
 
-function pinnedPathsKey(index: Record<string, string[]>): string {
-  return Object.entries(index).map(([k, v]) => `${k}:${v.join('|')}`).join(';')
-}
 // end MaterialsPage

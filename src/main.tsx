@@ -32,8 +32,8 @@ import { MoodlePage } from './components/MoodlePage'
 import { OverviewPage, type ConnectionPhase } from './components/OverviewPage'
 import {
   clearAllDownloadQueueState,
-  getDownloadQueueSnapshot,
-  subscribeDownloadQueue,
+  getDownloadQueueBadgeSnapshot,
+  subscribeDownloadQueueBadge,
 } from './services/downloadQueue'
 import {
   clearMoodleCoursePrefs,
@@ -112,7 +112,7 @@ function isApplePlatform(): boolean {
 }
 
 function App() {
-  const queueSnap = useSyncExternalStore(subscribeDownloadQueue, getDownloadQueueSnapshot, getDownloadQueueSnapshot)
+  const queueSnap = useSyncExternalStore(subscribeDownloadQueueBadge, getDownloadQueueBadgeSnapshot, getDownloadQueueBadgeSnapshot)
   const [authReady, setAuthReady] = useState(false)
   const [accountConfigured, setAccountConfigured] = useState(false)
   const [account, setAccount] = useState<{ username?: string; email?: string }>({})
