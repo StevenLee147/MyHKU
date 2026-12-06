@@ -364,7 +364,12 @@ export function SettingsPage({
                   <button className="check-link" onClick={() => void check(site)} disabled={isChecking}>
                     {isChecking ? <RefreshCw size={13} className="spin" /> : <Link2 size={13} />} {tr(locale, '检查连接', 'Check')}
                   </button>
-                  <a href={item.url} target="_blank" rel="noreferrer" aria-label={`Open ${item.label}`}>
+                  <a
+                    href={site === 'moodle' && state.state === 'connected' ? 'https://moodle.hku.hk/my/' : item.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`Open ${item.label}`}
+                  >
                     <ExternalLink size={14} />
                   </a>
                 </div>

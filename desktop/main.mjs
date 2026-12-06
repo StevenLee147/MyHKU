@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, safeStorage, session, shell, Tray, webFrameMain } from 'electron'
-import { computeFileSha1, evaluateRemoteResourceUpdate, fileLinksFromHtml, probeMoodleResource, resolveMoodleDownloads, saveMoodleDownload, scanStorageDirectory } from './downloads.mjs'
+import { computeFileSha1, createAuthenticatedNetFetcher, evaluateRemoteResourceUpdate, fileLinksFromHtml, probeMoodleResource, resolveMoodleDownloads, saveMoodleDownload, scanStorageDirectory } from './downloads.mjs'
 import { AuthCoordinator, AUTH_TIMING, SERVICE_URLS, inspectAuthPage, serviceForUrl } from './auth-flow.mjs'
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -288,6 +288,8 @@ async function resetAccountSessions() {
   // Destroy old documents before clearing cookies: a late callback must not
   // recreate the signed-out account's session or update a replacement record.
   auth.reset()
+  moodleDownloadRefreshPromise = null
+  lastMoodleDownloadRefreshAt = 0
   persistDownloadsGeneration += 1
   downloadedIndexDirty = false
   if (persistDownloadsTimer) { clearTimeout(persistDownloadsTimer); persistDownloadsTimer = null }
@@ -731,7 +733,11 @@ function startServiceLogin(record) {
     windowFlows.get(win)?.restart({ resume: record.resume })
     if (!record.revalidate && !record.resume) {
       const current = win.webContents.getURL()
-      const url = record.site === 'sis' ? SERVICE_URLS.portal : record.refresh && serviceForUrl(current) === record.site ? current : SERVICE_URLS[record.site]
+      const pendingBrowseUrl = record.pendingBrowseUrl
+      record.pendingBrowseUrl = null
+      const url = record.site === 'sis'
+        ? SERVICE_URLS.portal
+        : pendingBrowseUrl || (record.refresh && serviceForUrl(current) === record.site ? current : SERVICE_URLS[record.site])
       win.loadURL(url).catch(() => {})
     }
   }
@@ -811,7 +817,10 @@ function createAuthWindow(url, show = true, record = null) {
   win.webContents.on('will-redirect', (event, nextUrl) => {
     if (!isAllowedUrl(nextUrl)) event.preventDefault()
   })
-  win.webContents.on('did-navigate', (_event, nextUrl) => authTrace('did-navigate', nextUrl))
+  win.webContents.on('did-navigate', (_event, nextUrl) => {
+    if (record) record.pendingBrowseUrl = null
+    authTrace('did-navigate', nextUrl)
+  })
   win.webContents.on('did-finish-load', () => authTrace('did-finish-load', win.webContents.getURL()))
   win.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, mainFrame) => {
     authTrace('did-fail-load', validatedURL, String(errorCode))
@@ -860,10 +869,23 @@ function createDashboard() {
       const record = site && auth.request(site)
       if (record?.window && !record.window.isDestroyed()) {
         // A page opened to finish login should disappear on success. Keep
-        // windows open only when the user is browsing a connected service.
-        record.browse = record.state === 'connected'
+        // windows open when browsing a connected service or one transiently
+        // refreshing an already-established connection.
+        const keepVisible =
+          record.state === 'connected' ||
+          Boolean(record.refreshingConnected) ||
+          Boolean(record.browse && !['needs_2fa', 'manual_required', 'disconnected', 'error'].includes(record.state))
+        record.browse = keepVisible
         record.window.show()
-        if (record.state === 'connected') record.window.loadURL(url).catch(() => {})
+        if (keepVisible) {
+          const parsed = new URL(url)
+          const targetUrl =
+            site === 'moodle' && /^\/login\/index\.php$/i.test(parsed.pathname)
+              ? SERVICE_URLS.moodle
+              : url
+          record.pendingBrowseUrl = targetUrl
+          record.window.loadURL(targetUrl).catch(() => {})
+        }
       } else if (record) record.openWhenStarted = true
       else if (!site) createAuthWindow(url)
       return { action: 'deny' }
@@ -1035,144 +1057,11 @@ function markPathCreated(targetPath) {
 }
 
 // Electron 44 session.fetch(..., { redirect: 'manual' }) aborts 3xx redirects
-// with 'Error: Redirect was cancelled'. Use net.request with manual redirect
-// interception so per-hop host verification and streaming bodies both work.
+// with 'Error: Redirect was cancelled'. Use net.request with session cookies,
+// same-site origin, and manual redirect interception so per-hop host
+// verification and streaming bodies both work.
 function createAuthenticatedFetcher(targetSession, timeoutMs = 120_000, parentController = null) {
-  return (targetUrl, reqOptions = {}) => new Promise((resolve, reject) => {
-    const signal = parentController
-      ? AbortSignal.any([parentController.signal, AbortSignal.timeout(timeoutMs)])
-      : AbortSignal.timeout(timeoutMs)
-    if (signal.aborted) {
-      const abortErr = new Error('已取消下载')
-      abortErr.name = 'AbortError'
-      abortErr.code = 'ABORT_ERR'
-      reject(abortErr)
-      return
-    }
-    const method = reqOptions?.method || 'GET'
-    let req
-    try {
-      req = net.request({ url: targetUrl, method, session: targetSession, redirect: 'manual' })
-    } catch (err) {
-      reject(err)
-      return
-    }
-    let settled = false
-    let activeResp = null
-    const cleanup = () => {
-      signal.removeEventListener('abort', onAbort)
-    }
-    const onAbort = () => {
-      try { req.abort() } catch { /* ignore */ }
-      try { activeResp?.destroy?.() } catch { /* ignore */ }
-      if (!settled) {
-        settled = true
-        cleanup()
-        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
-        if (parentController?.signal.aborted) {
-          abortErr.name = 'AbortError'
-          abortErr.code = 'ABORT_ERR'
-        }
-        reject(abortErr)
-      }
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-
-    const toHeaders = rawHeaders => {
-      const headers = new Headers()
-      for (const [k, v] of Object.entries(rawHeaders || {})) {
-        if (Array.isArray(v)) {
-          for (const item of v) {
-            if (typeof item === 'string') headers.append(k, item)
-          }
-        } else if (typeof v === 'string') {
-          headers.set(k, v)
-        }
-      }
-      return headers
-    }
-
-    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      const headers = toHeaders(responseHeaders)
-      if (!headers.has('location') && redirectUrl) headers.set('location', redirectUrl)
-      resolve({
-        status: statusCode,
-        ok: false,
-        url: targetUrl,
-        headers,
-        body: { cancel: async () => {} },
-        text: async () => '',
-      })
-      try { req.abort() } catch { /* ignore */ }
-    })
-
-    req.on('response', resp => {
-      if (settled) {
-        try { resp.destroy?.() } catch { /* ignore */ }
-        return
-      }
-      settled = true
-      activeResp = resp
-      const status = resp.statusCode || 0
-      const headers = toHeaders(resp.headers)
-      let consumed = false
-      const cancelBody = async () => {
-        if (consumed) return
-        consumed = true
-        cleanup()
-        try { resp.destroy?.() } catch { /* ignore */ }
-      }
-      resp.once('end', cleanup)
-      resp.once('close', cleanup)
-      resp.once('error', cleanup)
-      resolve({
-        status,
-        ok: status >= 200 && status < 300,
-        url: targetUrl,
-        headers,
-        nodeStream: resp,
-        body: { cancel: cancelBody },
-        text: async () => {
-          if (consumed) return ''
-          consumed = true
-          try {
-            const chunks = []
-            let total = 0
-            for await (const chunk of resp) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-              total += buf.length
-              if (total > 8 * 1024 * 1024) break
-              chunks.push(buf)
-            }
-            return Buffer.concat(chunks).toString('utf8')
-          } finally {
-            cleanup()
-          }
-        },
-      })
-    })
-
-    req.on('error', err => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (signal.aborted) {
-        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
-        if (parentController?.signal.aborted) {
-          abortErr.name = 'AbortError'
-          abortErr.code = 'ABORT_ERR'
-        }
-        reject(abortErr)
-        return
-      }
-      reject(err)
-    })
-
-    req.end()
-  })
+  return createAuthenticatedNetFetcher(net, targetSession, timeoutMs, parentController)
 }
 
 function canonicalMaterialUrlKey(rawUrl) {
@@ -1343,6 +1232,28 @@ async function performMoodleDownloadOnce(rawRequest, controller) {
   }
 }
 
+let moodleDownloadRefreshPromise = null
+let lastMoodleDownloadRefreshAt = 0
+const MOODLE_DOWNLOAD_REFRESH_COOLDOWN_MS = 15_000
+
+function refreshMoodleSessionForDownload() {
+  if (moodleDownloadRefreshPromise) return moodleDownloadRefreshPromise
+  const now = Date.now()
+  if (auth.records.get('moodle')?.state === 'connected' && now - lastMoodleDownloadRefreshAt < MOODLE_DOWNLOAD_REFRESH_COOLDOWN_MS) {
+    return Promise.resolve(false)
+  }
+  lastMoodleDownloadRefreshAt = now
+  moodleDownloadRefreshPromise = (async () => {
+    try {
+      auth.request('moodle', { refresh: true })
+      return await waitForMoodleSessionReady(12_000)
+    } finally {
+      moodleDownloadRefreshPromise = null
+    }
+  })()
+  return moodleDownloadRefreshPromise
+}
+
 async function performMoodleDownload(rawRequest) {
   const isObjectReq = Boolean(rawRequest && typeof rawRequest === 'object')
   const taskId = isObjectReq && typeof rawRequest.taskId === 'string' && rawRequest.taskId ? rawRequest.taskId : ''
@@ -1354,8 +1265,7 @@ async function performMoodleDownload(rawRequest) {
       return await performMoodleDownloadOnce(rawRequest, controller)
     } catch (error) {
       if (!controller.signal.aborted && error instanceof Error && /会话已过期/.test(error.message) && readAccount()) {
-        auth.request('moodle', { refresh: true })
-        const reconnected = await waitForMoodleSessionReady(12_000)
+        const reconnected = await refreshMoodleSessionForDownload()
         if (reconnected && !controller.signal.aborted) {
           return await performMoodleDownloadOnce(rawRequest, controller)
         }

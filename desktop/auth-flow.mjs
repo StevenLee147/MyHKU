@@ -47,7 +47,14 @@ export class AuthCoordinator {
       if (show && ['manual_required', 'needs_2fa'].includes(record.state)) record.window?.show()
       if (record.state === 'error' || record.state === 'disconnected' || (refresh && record.state === 'connected') ||
         (resume && ['manual_required', 'needs_2fa'].includes(record.state))) {
-        Object.assign(record, { refresh: refresh && record.state === 'connected', state: 'queued', detail: '等待前一个服务完成自动登录', resume })
+        const wasConnected = refresh && record.state === 'connected'
+        Object.assign(record, {
+          refresh: wasConnected,
+          refreshingConnected: wasConnected || Boolean(record.refreshingConnected),
+          state: 'queued',
+          detail: '等待前一个服务完成自动登录',
+          resume,
+        })
         this.touch(record)
       }
     }
@@ -74,6 +81,9 @@ export class AuthCoordinator {
   update(site, state, detail = '') {
     const record = this.records.get(site)
     if (!record) return
+    if (['connected', 'error', 'disconnected', 'manual_required', 'needs_2fa'].includes(state)) {
+      record.refreshingConnected = false
+    }
     if (record.state !== state || record.detail !== detail) {
       Object.assign(record, { state, detail })
       this.touch(record)

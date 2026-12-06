@@ -106,6 +106,22 @@ test('failure advances the queue, explicit retry is queued once, reset invalidat
   assert.equal(auth.active, null)
 })
 
+test('refreshing an already connected service tracks refreshingConnected across queued and checking states', () => {
+  const auth = new AuthCoordinator(() => {})
+  const initial = auth.request('moodle')
+  assert.equal(Boolean(initial.refreshingConnected), false, 'initial unverified login is not refreshingConnected')
+  auth.update('moodle', 'connected')
+  auth.request('portal')
+  const queuedRefresh = auth.request('moodle', { refresh: true })
+  assert.equal(queuedRefresh.state, 'queued')
+  assert.equal(queuedRefresh.refreshingConnected, true, 'queued refresh preserves connected origin')
+  auth.update('portal', 'connected')
+  assert.equal(queuedRefresh.state, 'checking')
+  assert.equal(queuedRefresh.refreshingConnected, true, 'active checking refresh still preserves connected origin')
+  auth.update('moodle', 'connected')
+  assert.equal(queuedRefresh.refreshingConnected, false, 'settled connection clears refreshingConnected')
+})
+
 test('SIS aliases map to SIS while identity and unrelated hosts prove no service session', () => {
   for (const host of ['sweb', 'sis-main', 'intraweb']) assert.equal(serviceForUrl(`https://${host}.hku.hk/`), 'sis')
   assert.equal(serviceForUrl('https://login.microsoftonline.com/'), null)

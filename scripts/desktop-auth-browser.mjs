@@ -1,18 +1,20 @@
 // Real Chromium DOM regression tests with fictional credentials. No HKU
 // requests, stored accounts or installed application profiles are used.
-import { app, BrowserWindow } from 'electron'
+import { app, BrowserWindow, net as electronNet, session } from 'electron'
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { inspectAuthPage } from '../desktop/auth-flow.mjs'
+import { createAuthenticatedNetFetcher } from '../desktop/downloads.mjs'
 
 const profile = mkdtempSync(join(tmpdir(), 'myhku-auth-test-'))
 app.setPath('userData', profile)
 app.disableHardwareAcceleration()
 app.whenReady().then(async () => {
 const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
-win.webContents.session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: /^https?:/.test(details.url) }))
+win.webContents.session.webRequest.onBeforeRequest((details, callback) => callback({ cancel: /^https?:/.test(details.url) && !details.url.startsWith('http://127.0.0.1:') }))
 const credentials = { email: 'student@example.test', password: 'fictional-test-password' }
 let passed = 0
 async function fixture(name, html, url, verify) {
@@ -116,6 +118,61 @@ try {
     assert.equal((await run()).state, 'waiting')
     assert.equal(await read('document.querySelector("input[type=password]").value'), '')
   })
+  // Regression: createAuthenticatedNetFetcher must send SameSite=Lax and HttpOnly
+  // MoodleSession cookies from the partition across manual 303 redirects.
+  {
+    const seenCookies = []
+    const srv = http.createServer((req, res) => {
+      seenCookies.push({ url: req.url, method: req.method, cookie: req.headers.cookie || '' })
+      if (req.url === '/set-cookie') {
+        res.writeHead(200, {
+          'Set-Cookie': [
+            'MoodleSession=fixture-lax-session; Path=/; HttpOnly; SameSite=Lax',
+            'MoodleStrict=fixture-strict-token; Path=/; HttpOnly; SameSite=Strict',
+          ],
+          'Content-Type': 'text/plain',
+        })
+        res.end('ok')
+        return
+      }
+      if (!(req.headers.cookie || '').includes('MoodleSession=fixture-lax-session')) {
+        res.writeHead(303, { Location: '/login/index.php' })
+        res.end()
+        return
+      }
+      if (req.url === '/mod/resource/view.php?id=1') {
+        res.writeHead(303, { Location: '/pluginfile.php/1/lecture.pdf' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/pdf' })
+      res.end('Authenticated PDF bytes')
+    })
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+    try {
+      const port = srv.address().port
+      const base = `http://127.0.0.1:${port}`
+      const cookieSession = session.fromPartition('persist:myhku-cookie-regression')
+      const fetcher = createAuthenticatedNetFetcher(electronNet, cookieSession, 10_000)
+      const unauthHop = await fetcher(`${base}/mod/resource/view.php?id=1`)
+      assert.equal(unauthHop.status, 303)
+      assert.equal(unauthHop.headers.get('location'), '/login/index.php', 'unauthenticated request redirects to login')
+      const setResp = await fetcher(`${base}/set-cookie`)
+      assert.equal(await setResp.text(), 'ok')
+      const redirectHop = await fetcher(`${base}/mod/resource/view.php?id=1`)
+      assert.equal(redirectHop.status, 303)
+      assert.equal(redirectHop.headers.get('location'), '/pluginfile.php/1/lecture.pdf', 'authenticated request carries MoodleSession cookie')
+      const fileHop = await fetcher(`${base}${redirectHop.headers.get('location')}`)
+      assert.equal(fileHop.status, 200)
+      assert.equal(await fileHop.text(), 'Authenticated PDF bytes')
+      assert.equal(seenCookies.at(-1).cookie.includes('MoodleSession=fixture-lax-session'), true)
+      assert.equal(seenCookies.at(-1).cookie.includes('MoodleStrict=fixture-strict-token'), true)
+      console.log('PASS createAuthenticatedNetFetcher sends SameSite=Lax/Strict HttpOnly session cookies across 303 redirects')
+      passed++
+    } finally {
+      await new Promise(resolve => srv.close(resolve))
+    }
+  }
   console.log(`${passed} Chromium auth regressions passed`)
   win.destroy()
   app.exit(0)

@@ -19,24 +19,33 @@ export function moodleDownloadUrl(value) {
 }
 
 function isLoginRedirectUrl(url) {
-  return LOGIN_REDIRECT_HOST.test(url.hostname) || LOGIN_REDIRECT_PATH.test(url.pathname)
+  if (LOGIN_REDIRECT_HOST.test(url.hostname)) return true
+  const isHkuHost = url.hostname === 'hku.hk' || url.hostname.endsWith('.hku.hk')
+  return isHkuHost && LOGIN_REDIRECT_PATH.test(url.pathname)
 }
 
 function verifiedRedirectDownloadUrl(rawHref) {
   const url = new URL(rawHref)
-  if (url.protocol !== 'https:' || url.username || url.password || isLoginRedirectUrl(url)) {
+  if (url.username || url.password || isLoginRedirectUrl(url)) {
+    throw new Error('Moodle 会话已过期，请在设置中重新连接')
+  }
+  const isHkuHost = url.hostname === 'hku.hk' || url.hostname.endsWith('.hku.hk')
+  if (!isHkuHost) {
+    if (url.protocol === 'https:' || url.protocol === 'http:') {
+      const extErr = new Error(`该资料指向外部链接（${url.hostname}），请点击浏览器图标查看`)
+      extErr.code = 'EXTERNAL_LINK'
+      extErr.externalUrl = url.href
+      throw extErr
+    }
+    throw new Error('Moodle 会话已过期，请在设置中重新连接')
+  }
+  if (url.protocol !== 'https:') {
     throw new Error('Moodle 会话已过期，请在设置中重新连接')
   }
   if (url.hostname === 'moodle.hku.hk') {
     return moodleDownloadUrl(url.href)
   }
-  if (url.hostname === 'hku.hk' || url.hostname.endsWith('.hku.hk')) {
-    return url
-  }
-  const extErr = new Error(`该资料指向外部链接（${url.hostname}），请点击浏览器图标查看`)
-  extErr.code = 'EXTERNAL_LINK'
-  extErr.externalUrl = url.href
-  throw extErr
+  return url
 }
 
 function decodeHtmlEntities(raw) {
@@ -769,4 +778,152 @@ export async function scanStorageDirectory(storageDir, maxFiles = 2500) {
   }
   await walk(root, 0, '', '')
   return { root, exists: true, courses: courses.sort(), files }
+}
+
+export function createAuthenticatedNetFetcher(netModule, targetSession, timeoutMs = 120_000, parentController = null) {
+  return (targetUrl, reqOptions = {}) => new Promise((resolve, reject) => {
+    const signal = parentController
+      ? AbortSignal.any([parentController.signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs)
+    if (signal.aborted) {
+      const abortErr = new Error('已取消下载')
+      abortErr.name = 'AbortError'
+      abortErr.code = 'ABORT_ERR'
+      reject(abortErr)
+      return
+    }
+    const method = reqOptions?.method || 'GET'
+    let parsedOrigin
+    try { parsedOrigin = new URL(targetUrl).origin } catch { parsedOrigin = undefined }
+    let req
+    try {
+      // Electron net.request omits session cookies unless useSessionCookies is
+      // true, and requires a same-site origin initiator for SameSite=Lax cookies.
+      req = netModule.request({
+        url: targetUrl,
+        method,
+        session: targetSession,
+        redirect: 'manual',
+        useSessionCookies: true,
+        ...(parsedOrigin ? { origin: parsedOrigin } : {}),
+      })
+    } catch (err) {
+      reject(err)
+      return
+    }
+    let settled = false
+    let activeResp = null
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      try { req.abort() } catch { /* ignore */ }
+      try { activeResp?.destroy?.() } catch { /* ignore */ }
+      if (!settled) {
+        settled = true
+        cleanup()
+        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
+        if (parentController?.signal.aborted) {
+          abortErr.name = 'AbortError'
+          abortErr.code = 'ABORT_ERR'
+        }
+        reject(abortErr)
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+
+    const toHeaders = rawHeaders => {
+      const headers = new Headers()
+      for (const [k, v] of Object.entries(rawHeaders || {})) {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (typeof item === 'string') headers.append(k, item)
+          }
+        } else if (typeof v === 'string') {
+          headers.set(k, v)
+        }
+      }
+      return headers
+    }
+
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      const headers = toHeaders(responseHeaders)
+      if (!headers.has('location') && redirectUrl) headers.set('location', redirectUrl)
+      resolve({
+        status: statusCode,
+        ok: false,
+        url: targetUrl,
+        headers,
+        body: { cancel: async () => {} },
+        text: async () => '',
+      })
+      try { req.abort() } catch { /* ignore */ }
+    })
+
+    req.on('response', resp => {
+      if (settled) {
+        try { resp.destroy?.() } catch { /* ignore */ }
+        return
+      }
+      settled = true
+      activeResp = resp
+      const status = resp.statusCode || 0
+      const headers = toHeaders(resp.headers)
+      let consumed = false
+      const cancelBody = async () => {
+        if (consumed) return
+        consumed = true
+        cleanup()
+        try { resp.destroy?.() } catch { /* ignore */ }
+      }
+      resp.once('end', cleanup)
+      resp.once('close', cleanup)
+      resp.once('error', cleanup)
+      resolve({
+        status,
+        ok: status >= 200 && status < 300,
+        url: targetUrl,
+        headers,
+        nodeStream: resp,
+        body: { cancel: cancelBody },
+        text: async () => {
+          if (consumed) return ''
+          consumed = true
+          try {
+            const chunks = []
+            let total = 0
+            for await (const chunk of resp) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+              total += buf.length
+              if (total > 8 * 1024 * 1024) break
+              chunks.push(buf)
+            }
+            return Buffer.concat(chunks).toString('utf8')
+          } finally {
+            cleanup()
+          }
+        },
+      })
+    })
+
+    req.on('error', err => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (signal.aborted) {
+        const abortErr = new Error(parentController?.signal.aborted ? '已取消下载' : '网络请求超时，请检查连接后重试')
+        if (parentController?.signal.aborted) {
+          abortErr.name = 'AbortError'
+          abortErr.code = 'ABORT_ERR'
+        }
+        reject(abortErr)
+      }
+      reject(err)
+    })
+
+    req.end()
+  })
 }

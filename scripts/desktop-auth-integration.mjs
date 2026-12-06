@@ -105,6 +105,12 @@ app.whenReady().then(async () => {
     if (url.hostname === 'intraweb.hku.hk') return html('<p>Loading…</p>')
     if (url.hostname === 'moodle.hku.hk') {
       if (url.pathname === '/mod/resource/view.php') {
+        if (url.searchParams.get('id') === '401') {
+          return new Response('', {
+            status: 303,
+            headers: { Location: 'https://moodle.hku.hk/login/index.php' },
+          })
+        }
         if (url.searchParams.get('id') === '303') {
           return new Response('', {
             status: 303,
@@ -217,6 +223,14 @@ app.whenReady().then(async () => {
   const redirectDetailed = await invoke('window.myhkuDesktop.downloadResourceDetailed({ taskId: "dl-redir-303", url: "https://moodle.hku.hk/mod/resource/view.php?id=303", course: "GLIS1901 Foundations", title: "Redirected Lecture", organizeMode: "bglis" })')
   assert.equal(redirectDetailed.count, 1, 'HTTP 303 Moodle redirect downloads cleanly without Redirect was cancelled error')
   assert.equal(readFileSync(redirectDetailed.paths[0], 'utf8'), 'Redirected PDF fixture bytes')
+  const moodleVisitsBefore401 = visits.moodle
+  await Promise.all([
+    assert.rejects(invoke('window.myhkuDesktop.downloadResourceDetailed({ taskId: "dl-401-a", url: "https://moodle.hku.hk/mod/resource/view.php?id=401", course: "GLIS1901", title: "Restricted A", organizeMode: "bglis" })'), /会话已过期/),
+    assert.rejects(invoke('window.myhkuDesktop.downloadResourceDetailed({ taskId: "dl-401-b", url: "https://moodle.hku.hk/mod/resource/view.php?id=401", course: "GLIS1901", title: "Restricted B", organizeMode: "bglis" })'), /会话已过期/),
+  ])
+  await assert.rejects(invoke('window.myhkuDesktop.downloadResourceDetailed({ taskId: "dl-401-c", url: "https://moodle.hku.hk/mod/resource/view.php?id=401", course: "GLIS1901", title: "Restricted C", organizeMode: "bglis" })'), /会话已过期/)
+  assert.equal(visits.moodle - moodleVisitsBefore401, 1, 'concurrent and sequential login redirects coalesce and respect cooldown instead of oscillating Moodle state')
+  assert.equal((await invoke('window.myhkuDesktop.authSessions()')).moodle.state, 'connected')
   assert.equal(BrowserWindow.getAllWindows().length, 4, 'download parser creates zero extra BrowserWindows and no original page window opens')
   assert.equal(shows, dashboardShows, 'resource download never reveals a window')
   console.log('PASS native resource IPC downloads file bytes without opening the Moodle page')
@@ -335,9 +349,28 @@ app.whenReady().then(async () => {
   await moodleWindow.webContents.executeJavaScript('document.body.innerHTML = "<div data-region=myoverview>No courses</div>"')
   await until(async () => (await invoke('window.myhkuDesktop.authSessions()')).moodle.state === 'connected', 'manual login updates native status')
   assert.equal(moodleWindow.isVisible(), false, 'manually opened login hides on completion')
-  await invoke('window.open("https://moodle.hku.hk/my/", "_blank")')
+  await invoke('window.open("https://moodle.hku.hk/login/index.php?authCAS=CAS", "_blank")')
   await until(async () => (await invoke('window.myhkuDesktop.authSessions()')).moodle.state === 'connected' && !moodleWindow.webContents.isLoading(), 'explicit course browsing')
+  assert.equal(moodleWindow.webContents.getURL(), 'https://moodle.hku.hk/my/', 'opening Moodle CAS URL while connected lands directly on Moodle dashboard')
   assert.equal(moodleWindow.isVisible(), true, 'connected service browsing remains visible')
+  moodleWindow.close()
+  assert.equal(moodleWindow.isVisible(), false, 'closing browse window hides it cleanly')
+  // Regression: opening a standalone page while a connected service is transiently
+  // refreshing must keep the window visible after refresh completes.
+  portalMode = 'blank'
+  holdResources = true
+  await invoke('window.myhkuDesktop.refreshHku()')
+  await until(async () => (await invoke('window.myhkuDesktop.authSessions()')).moodle.state === 'queued', 'Moodle queued behind background refresh')
+  await invoke('window.open("https://moodle.hku.hk/my/", "_blank")')
+  assert.equal(moodleWindow.isVisible(), true, 'standalone window opens immediately during transient refresh')
+  portalMode = 'normal'
+  releaseResources()
+  await portalWindow.loadURL('https://studentportal.hku.hk/en-US/').catch(error => { if (error.errno !== -3) throw error })
+  await until(async () => {
+    const s = await invoke('window.myhkuDesktop.authSessions()')
+    return s.portal.state === 'connected' && s.sis.state === 'connected' && s.moodle.state === 'connected'
+  }, 'all services reconnect after transient refresh')
+  assert.equal(moodleWindow.isVisible(), true, 'standalone window opened during refresh does not auto-close on reconnect')
   const oldFrame = moodleWindow.webContents.mainFrame
   const oldExecute = oldFrame.executeJavaScript
   let finishOldInspection

@@ -390,6 +390,18 @@ test('regression: compressed Content-Length drift, legacy signatures, cross-cour
     assert.equal(boundedScan.files.some(f => f.filename === 'Project_Spec.pdf'), true, 'indexes valid course category file at depth 2')
     assert.equal(boundedScan.files.some(f => f.filename === 'sample001.png'), false, 'skips deep nested dataset files beyond category depth')
     assert.equal(boundedScan.files.some(f => f.filename === 'index.js'), false, 'skips ignored build/dependency directories')
+
+    // 9. External HTTP or external /auth/ links in mod/url/view.php surface EXTERNAL_LINK instead of false Moodle session expiry
+    for (const extHref of ['http://external.example.org/paper.pdf', 'https://external.example.org/auth/paper.pdf']) {
+      await assert.rejects(
+        () => resolveMoodleDownloads(
+          'https://moodle.hku.hk/mod/url/view.php?id=777',
+          async () => ({ status: 303, ok: false, headers: new Headers({ location: extHref }), body: { cancel: async () => {} } }),
+          async () => [],
+        ),
+        err => err?.code === 'EXTERNAL_LINK',
+      )
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
